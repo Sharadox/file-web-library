@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.2
+
+database-web-library 0.8.0's development build, the one account-web-library uses, and its `databaseErrorCode` in `removeFiles` instead of reading the code by hand; kysely from ^0.28.20 like the account library, so a site holds one copy.
+
 ## 0.1.1
 
 Transactions come from database-web-library's `inTransaction` (`transaction`, 0.7.0), not a private copy.
