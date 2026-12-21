@@ -8,3 +8,13 @@ This file describes the repository itself, for language models and agents.
 - Agents: AGENTS.md (purpose, layout, commands, rules, how its specialist agent works); the workspace guide is https://github.com/Sharadox/sharadox-tool/blob/index/AGENTS.md
 - Commands: pnpm install, pnpm test:unit, pnpm build, pnpm lint, pnpm type-check, pnpm verify
 - License: Sharadox Open Source License (Licença de Código Aberto Sharadox) 0.3.0; LICENSE.md links the binding Portuguese text (source/license/portuguese.md) and the English translation (source/license/english.md)
+
+## What it holds
+
+- Storage: `FileStorage` (`file-storage/type`: put, get, copy, remove, list, createUploadAddress, createReadAddress); `createAmazonS3FileStorage`, `amazonS3FileStorageFromEnvironment`, `fileStorageBranch` (`amazon-s3-file-storage`, Vercel OIDC role, presigned PUT/GET); `createMemoryFileStorage` (tests).
+- Keys: `fileKey` → `<branch>/<area>/<thing>/<UUIDv7>.<extension>`, `fileKeyPrefix`, `fileAreaPrefix`, `uploadKey` (`<branch>/<area>/upload/<id>`, the quarantine); `isBranchName`.
+- Checks: `checkUpload(bytes, { declaredType, fileName?, types?, maximumBytes?, maximumPdfBytes?, maximumWidth?, maximumHeight?, maximumPixels? })` (type from the content, declared type and extension, size, polyglots, decoded images via sharp, HEIC size from its structure, PDFs via `checkPdf`, SVGs via `checkSvg`); `FILE_TYPES`, `IMAGE_FILE_TYPES`, `fileTypeOf`; `sniffImageType`, `findImageEnd`, `readHeicSize`, `checkPdf`, `checkSvg`, `findForeignSignature`.
+- Database: `FILE_MIGRATIONS` (`file/0001-file`: `file_branch`, `file_thing`, `file`, type tables `file_png` … `file_pdf` with exactly one per file, `file_original_name`, `upload`), applied into the application's schema after its audit and type-count functions; `FileDatabase`, `FileServer`.
+- Files: `insertFile` (row first, `link` in the same transaction), `readFiles`, `removeFiles` (objects first, confirmed gone; `file-kept` when a RESTRICT row keeps one), `sweepOrphanFiles`, `deleteBranchFiles`, `createFileReadAddress`, `deleteFileObjects`, `sweepOrphanObjects`, `identifierRowId`, `uuidList`.
+- Direct uploads (past Vercel's 4.5 MB request limit): `createUpload` (presigned PUT to the quarantine), `sendFile` and `uploadFile` (browser), `completeUpload` (checks, records, copies, deletes the quarantine copy), `sweepUploads`; the `FileDrop` component.
+- Tests: `createTestFileServer` (PGlite), `createTestImage` (also a HEIC's structure), `createTestPdf`.

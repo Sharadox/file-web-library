@@ -9,6 +9,9 @@ Files for web applications: storage in S3 with a database row for every object, 
 ## Layout
 
 - `source/`: the code, one thing per folder named after it (`index.ts(x)`, with `type.ts`, `index.module.scss`, `unit-test.ts(x)`, `benchmark-test.ts` beside it); imports use the package name (`@sharadox/<repository>/…`), never `@/`
+- `source/file-migration/`: the library's migrations, forward only (`file/0001-file`; never edit one once applied, add the next), applied by the application into its own schema
+- `source/test-*/`: test helpers (a file server on PGlite, images, PDFs), for this library's tests and applications' own
+- `source/style/`: the Sass tokens of the components, read from interface-web-library's custom properties
 - `source/license/`: the license texts, `portuguese.md` (binding) and `english.md` (translation)
 - `.github/`: continuous integration and Dependabot, written by the tool's `workflow-sync` from `Sharadox/git-hub-action-library` (do not edit by hand)
 - `.husky/`: the pre-commit hook (lint-staged)
@@ -42,7 +45,11 @@ Read the [workspace guide](https://github.com/Sharadox/sharadox-tool/blob/index/
 - **Names:** American English, no abbreviations, kebab case with acronyms whole (`type-script`, `git-hub`); actions named by their verb, object then verb (`contact-send`, `worktree-create`), never a noun form (see Naming in the workspace guide); one thing per file; folders singular.
 - **Secrets:** never printed, never committed; the tool's `with-credentials` gives a command the credentials it needs. Nothing that costs money without the owner's yes.
 - **Redirects** are always temporary (307/302).
-- Keep it passing every check a real repository passes (100% coverage included).
+- Keep it passing every check a real repository passes (100% coverage included). Database tests start PGlite (`createTestFileServer`); component tests choose happy-dom in their first line.
+- **External files first:** an object's row is written before the object, and the object is deleted and confirmed gone before its row (`removeFiles`); a row another row keeps (`RESTRICT`) stops a deletion before any object goes.
+- **Every upload passes `checkUpload`** in code before it is kept, whatever the browser checked; direct uploads land in the quarantine (`<branch>/<area>/upload/<id>`) and become files only through `completeUpload`.
+- Object keys are `<branch>/<area>/<thing>/<UUIDv7>.<extension>`; listings and deletions stay inside the server's own `<branch>/<area>/`, so applications sharing a bucket never touch each other's objects.
+- The Database rules: UUIDv7 ids, the audit columns, one table per type (`file_<type>`, exactly one per file), presence tables (`file_original_name`), no display text.
 - **License:** Sharadox Open Source License (Licença de Código Aberto Sharadox), version 0.3.0. `LICENSE.md` is the only license file at the root; the texts are in `source/license/`. `package.json` says `"license": "SEE LICENSE IN LICENSE.md"`.
 
 ## Specialist agent
