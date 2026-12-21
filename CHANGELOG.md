@@ -4,4 +4,17 @@ What changed in each version of `@sharadox/file-web-library`, newest first.
 
 ## 0.1.0
 
-Started from the Sharadox library template: the scaffold, its license and the branch flow.
+The first version, taken out of account-web-library and grown for the platform:
+
+- From account-web-library: the file storage (S3 through the deployment's role, memory for tests), object keys,
+  branch names, and the upload checks (`checkUpload`, `checkSvg`, `sniffImageType`, `findImageEnd`,
+  `findForeignSignature`, `createTestImage`).
+- HEIC: known by its brands, sized from its structure (`readHeicSize`), checked without decoding.
+- PDF: `checkPdf` (header and trailer, no JavaScript, launch or open actions, actions on events, embedded files,
+  encryption or filters it can't look through, also inside compressed streams), `createTestPdf`.
+- `checkUpload` takes the types it accepts (`types`, the images a browser shows by default) and a PDF byte limit.
+- The storage copies objects, lists their sizes, and gives presigned addresses to upload to and read from.
+- Its own tables (`FILE_MIGRATIONS`) and the functions on them: `insertFile`, `readFiles`, `removeFiles`,
+  `sweepOrphanFiles`, `deleteBranchFiles`, `createFileReadAddress`.
+- Direct uploads through a quarantine: `createUpload`, `sendFile`, `uploadFile`, `completeUpload`, `sweepUploads`,
+  and the `FileDrop` component.
