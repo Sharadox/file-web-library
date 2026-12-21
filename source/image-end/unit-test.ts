@@ -7,12 +7,15 @@ const join = (...parts: (Uint8Array | number[])[]) => new Uint8Array(parts.flatM
 const ascii = (text: string) => [...new TextEncoder().encode(text)];
 const uint32 = (value: number) => [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255];
 
-test.each(["png", "jpeg", "gif", "webp", "avif"] as const)("a real %s ends at its last byte", async (format) => {
-  const image = await createTestImage(format);
-  const contentType = `image/${format}`;
-  expect(findImageEnd(image, contentType)).toBe(image.length);
-  expect(findImageEnd(join(image, ascii("PK trailing")), contentType)).toBe(image.length);
-});
+test.each(["png", "jpeg", "gif", "webp", "avif", "heic"] as const)(
+  "a real %s ends at its last byte",
+  async (format) => {
+    const image = await createTestImage(format);
+    const contentType = `image/${format}`;
+    expect(findImageEnd(image, contentType)).toBe(image.length);
+    expect(findImageEnd(join(image, ascii("PK trailing")), contentType)).toBe(image.length);
+  },
+);
 
 test("an SVG ends at its last byte (its reader refuses anything after the root)", () => {
   expect(findImageEnd(new Uint8Array(5), "image/svg+xml")).toBe(5);
@@ -97,4 +100,10 @@ test("AVIF: top-level boxes, 64-bit sizes and a last box to the end; it ends whe
 
 test("nothing for a type it doesn't know", () => {
   expect(findImageEnd(new Uint8Array(3), "text/plain")).toBeUndefined();
+});
+
+test("HEIC ends like AVIF, after its last whole top-level box", () => {
+  const ftyp = [...uint32(16), ...ascii("ftypheic"), 0, 0, 0, 0];
+  expect(findImageEnd(join(ftyp, [0, 0, 0, 0, ...ascii("mdat"), 1, 2, 3]), "image/heic")).toBe(27);
+  expect(findImageEnd(join(ftyp, [0, 0, 0, 9, ...ascii("mdat")]), "image/heic")).toBe(16);
 });

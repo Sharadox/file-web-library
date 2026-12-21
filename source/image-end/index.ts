@@ -80,8 +80,8 @@ function webpEnd(bytes: Uint8Array): number | undefined {
   return end > bytes.length ? undefined : end;
 }
 
-/** AVIF (ISO base media): top-level boxes one after another, up to the last one that fits whole. */
-function avifEnd(bytes: Uint8Array): number {
+/** AVIF and HEIC (ISO base media): top-level boxes one after another, up to the last one that fits whole. */
+function isoBaseMediaEnd(bytes: Uint8Array): number {
   let at = 0;
   while (at + 8 <= bytes.length) {
     let size = uint32(bytes, at);
@@ -99,7 +99,7 @@ function avifEnd(bytes: Uint8Array): number {
 
 /**
  * Where an image's own data ends, by its format's structure (PNG after IEND, JPEG after EOI, GIF after its trailer,
- * WebP and AVIF by their sizes); undefined when the structure is broken. Anything after the end was added to the
+ * WebP by its size, AVIF and HEIC by their boxes' sizes); undefined when the structure is broken. Anything after the end was added to the
  * image (a polyglot hides another file there). An SVG's reader already refuses anything after its root, so it ends
  * at its last byte.
  *
@@ -117,7 +117,8 @@ export function findImageEnd(bytes: Uint8Array, contentType: string): number | u
     case "image/webp":
       return webpEnd(bytes);
     case "image/avif":
-      return avifEnd(bytes);
+    case "image/heic":
+      return isoBaseMediaEnd(bytes);
     case "image/svg+xml":
       return bytes.length;
     default:

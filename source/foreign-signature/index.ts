@@ -1,4 +1,4 @@
-import type { ForeignFormat } from "@sharadox/file-web-library/foreign-signature/type";
+import type { ForeignFormat, ForeignSignatureOptions } from "@sharadox/file-web-library/foreign-signature/type";
 
 /** Signatures found by their exact bytes. */
 const EXACT: [ForeignFormat, Buffer][] = [
@@ -33,16 +33,21 @@ function hasZipEntry(buffer: Buffer): boolean {
 /**
  * The format of another kind of file hidden inside some bytes (what makes a polyglot: a file that is also a zip, a
  * PDF, an archive or a web page), or undefined. Zip headers count only with a plausible version, so the random bytes
- * of compressed images almost never match by chance.
+ * of compressed images almost never match by chance. Formats in `ignore` aren't looked for (a PDF's own signature).
  *
  * @example
  * findForeignSignature(pngWithZipInside); // "zip"
  */
-export function findForeignSignature(bytes: Uint8Array): ForeignFormat | undefined {
+export function findForeignSignature(
+  bytes: Uint8Array,
+  { ignore = [] }: ForeignSignatureOptions = {},
+): ForeignFormat | undefined {
   const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (hasZipEntry(buffer)) return "zip";
-  for (const [format, signature] of EXACT) if (buffer.includes(signature)) return format;
+  if (!ignore.includes("zip") && hasZipEntry(buffer)) return "zip";
+  for (const [format, signature] of EXACT) if (!ignore.includes(format) && buffer.includes(signature)) return format;
+  const markup = MARKUP.filter(([format]) => !ignore.includes(format));
+  if (markup.length === 0) return undefined;
   const lower = Buffer.from(bytes.map((byte) => (byte >= 0x41 && byte <= 0x5a ? byte + 0x20 : byte)));
-  for (const [format, signature] of MARKUP) if (lower.includes(signature, 0, "latin1")) return format;
+  for (const [format, signature] of markup) if (lower.includes(signature, 0, "latin1")) return format;
   return undefined;
 }

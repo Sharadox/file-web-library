@@ -1,6 +1,7 @@
 import { crc32 } from "node:zlib";
 import { expect, test } from "vitest";
 import { createTestImage } from "@sharadox/file-web-library/test-image";
+import { createTestPdf } from "@sharadox/file-web-library/test-pdf";
 import { checkUpload, UPLOAD_MAXIMUM_BYTES } from "@sharadox/file-web-library/upload-check";
 
 const join = (...parts: (Uint8Array | number[])[]) => new Uint8Array(parts.flatMap((part) => [...part]));
@@ -123,4 +124,92 @@ test("refuses images over the size limits", async () => {
     accepted: false,
     reason: "dimensions",
   });
+});
+
+const EVERY_TYPE = ["png", "jpeg", "gif", "webp", "avif", "svg", "heic", "pdf"] as const;
+
+test("HEIC and PDF only when asked for: by default an upload is one of the images a browser shows", async () => {
+  const heic = await createTestImage("heic", { width: 30, height: 20 });
+  expect(await checkUpload(heic, { declaredType: "image/heic" })).toEqual({ accepted: false, reason: "type" });
+  expect(await checkUpload(createTestPdf(), { declaredType: "application/pdf" })).toEqual({
+    accepted: false,
+    reason: "type",
+  });
+  const png = await createTestImage("png");
+  expect(await checkUpload(png, { declaredType: "image/png", types: ["pdf"] })).toEqual({
+    accepted: false,
+    reason: "type",
+  });
+});
+
+test("a HEIC: its size read from its structure (it isn't decoded), as image/heic or image/heif, named .heic or .heif", async () => {
+  const heic = await createTestImage("heic", { width: 4032, height: 3024 });
+  const accepted = { accepted: true, contentType: "image/heic", extension: "heic", width: 4032, height: 3024 };
+  const limits = { types: EVERY_TYPE, maximumWidth: 12_000, maximumHeight: 12_000, maximumPixels: 144_000_000 };
+  expect(await checkUpload(heic, { declaredType: "image/heic", fileName: "IMG_0001.HEIC", ...limits })).toEqual(
+    accepted,
+  );
+  expect(await checkUpload(heic, { declaredType: "image/heif", fileName: "a.heif", ...limits })).toEqual(accepted);
+  expect(await checkUpload(heic, { declaredType: "image/jpeg", ...limits })).toEqual({
+    accepted: false,
+    reason: "mismatch",
+  });
+  expect(await checkUpload(heic, { declaredType: "image/heic", fileName: "a.jpg", ...limits })).toEqual({
+    accepted: false,
+    reason: "extension",
+  });
+});
+
+test("a HEIC is refused over the size limits, without a size, cut short, or with something inside or after it", async () => {
+  const heic = await createTestImage("heic", { width: 5000, height: 10 });
+  const check = (bytes: Uint8Array, more = {}) =>
+    checkUpload(bytes, { declaredType: "image/heic", types: EVERY_TYPE, ...more });
+  expect(await check(heic)).toEqual({ accepted: false, reason: "dimensions" });
+  expect(await check(await createTestImage("heic", { width: 10, height: 5000 }))).toEqual({
+    accepted: false,
+    reason: "dimensions",
+  });
+  expect(await check(heic, { maximumWidth: 5000, maximumPixels: 49_999 })).toEqual({
+    accepted: false,
+    reason: "dimensions",
+  });
+  const ftyp = [...uint32(24), ...ascii("ftypheic"), 0, 0, 0, 0, ...ascii("mif1heic")];
+  expect(await check(join(ftyp, [...uint32(9), ...ascii("mdat"), 1]))).toEqual({ accepted: false, reason: "corrupt" });
+  expect(await check(join(ftyp, [0, 0, 0, 9, ...ascii("mda")]))).toEqual({ accepted: false, reason: "polyglot" });
+  expect(await check(join(ftyp, [...uint32(16), ...ascii("mdat"), ...ascii("PK"), 3, 4, 20, 0]))).toEqual({
+    accepted: false,
+    reason: "polyglot",
+  });
+});
+
+test("a PDF: safe by checkPdf, under its own byte limit, as application/pdf named .pdf", async () => {
+  const pdf = createTestPdf();
+  const check = (bytes: Uint8Array, more = {}) =>
+    checkUpload(bytes, { declaredType: "application/pdf", fileName: "Order.PDF", types: EVERY_TYPE, ...more });
+  expect(await check(pdf)).toEqual({ accepted: true, contentType: "application/pdf", extension: "pdf" });
+  expect(await check(pdf, { maximumPdfBytes: pdf.length - 1 })).toEqual({ accepted: false, reason: "size" });
+  expect(await check(pdf, { maximumBytes: 10, maximumPdfBytes: pdf.length })).toMatchObject({ accepted: true });
+  const png = await createTestImage("png");
+  expect(
+    await check(png, { declaredType: "image/png", fileName: "a.png", maximumBytes: 10, maximumPdfBytes: 10_000 }),
+  ).toEqual({
+    accepted: false,
+    reason: "size",
+  });
+  expect(await check(pdf, { fileName: "order.png" })).toEqual({ accepted: false, reason: "extension" });
+  expect(await check(pdf, { declaredType: "image/png" })).toEqual({ accepted: false, reason: "mismatch" });
+});
+
+test("a PDF is refused when unsafe, broken, or hiding another file (its own text may name web pages)", async () => {
+  const check = (bytes: Uint8Array) => checkUpload(bytes, { declaredType: "application/pdf", types: EVERY_TYPE });
+  expect(await check(createTestPdf({ objects: ["<< /S /JavaScript /JS (x) >>"] }))).toEqual({
+    accepted: false,
+    reason: "unsafe",
+  });
+  expect(await check(join(createTestPdf(), ascii("tail")))).toEqual({ accepted: false, reason: "corrupt" });
+  expect(await check(join(createTestPdf(), [...ascii("PK"), 3, 4, 20, 0]))).toEqual({
+    accepted: false,
+    reason: "polyglot",
+  });
+  expect(await check(createTestPdf({ objects: ["(<html> <?php %PDF-)"] }))).toMatchObject({ accepted: true });
 });

@@ -50,3 +50,18 @@ test("anything else is unknown", () => {
   expect(sniffImageType(bytes(0, 0, 0, 0x08, ...ascii("ftyp")))).toBeUndefined();
   expect(sniffImageType(bytes(0xff, 0xfe, 0x00))).toBeUndefined();
 });
+
+test("knows HEIC by an HEVC brand of its file type box, as its major brand or a compatible one", () => {
+  const heic = { contentType: "image/heic", extension: "heic" };
+  for (const brand of ["heic", "heix", "heim", "heis", "hevc", "hevx"])
+    expect(sniffImageType(bytes(0, 0, 0, 0x10, ...ascii(`ftyp${brand}`), 0, 0, 0, 0))).toEqual(heic);
+  // An iPhone photo: major brand heic, compatible mif1 and heic.
+  expect(sniffImageType(bytes(0, 0, 0, 0x18, ...ascii("ftypmif1"), 0, 0, 0, 0, ...ascii("mif1heic")))).toEqual(heic);
+  // A HEIF image of another coding (mif1 alone) is neither.
+  expect(sniffImageType(bytes(0, 0, 0, 0x14, ...ascii("ftypmif1"), 0, 0, 0, 0, ...ascii("mif1")))).toBeUndefined();
+  // AVIF wins when both are named: it is decoded, HEIC isn't.
+  expect(sniffImageType(bytes(0, 0, 0, 0x18, ...ascii("ftypheic"), 0, 0, 0, 0, ...ascii("avif")))).toEqual({
+    contentType: "image/avif",
+    extension: "avif",
+  });
+});

@@ -35,3 +35,13 @@ test.each([
 ])("finds nothing in %s", (_name, content) => {
   expect(findForeignSignature(content)).toBeUndefined();
 });
+
+test("formats to ignore are not looked for (a PDF's own signature, or markup in its text)", () => {
+  const pdf = new TextEncoder().encode("%PDF-1.7 <html> <?php");
+  expect(findForeignSignature(pdf)).toBe("pdf");
+  expect(findForeignSignature(pdf, { ignore: ["pdf", "html", "php"] })).toBeUndefined();
+  expect(findForeignSignature(pdf, { ignore: ["pdf"] })).toBe("html");
+  const zip = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 20, 0]);
+  expect(findForeignSignature(zip, { ignore: ["pdf", "html", "php"] })).toBe("zip");
+  expect(findForeignSignature(zip, { ignore: ["zip"] })).toBeUndefined();
+});
