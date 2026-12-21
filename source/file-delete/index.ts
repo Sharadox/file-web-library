@@ -1,3 +1,4 @@
+import { databaseErrorCode } from "@sharadox/database-web-library/database-error-code";
 import type { FileDelete } from "@sharadox/file-web-library/file-delete/type";
 import type { FileDatabase } from "@sharadox/file-web-library/file-database/type";
 import { deleteFileObjects } from "@sharadox/file-web-library/file-object-delete";
@@ -50,7 +51,8 @@ export async function removeFiles<Schema extends FileDatabase>(
     });
   } catch (error) {
     if (error instanceof ObjectKept) return { removed: false, reason: "file-storage" };
-    if (KEPT_CODES.has((error as { code?: string }).code!)) return { removed: false, reason: "file-kept" };
+    const code = databaseErrorCode(error);
+    if (code !== undefined && KEPT_CODES.has(code)) return { removed: false, reason: "file-kept" };
     throw error;
   }
 }
