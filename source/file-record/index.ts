@@ -1,4 +1,5 @@
 import { sql, type Kysely } from "kysely";
+import { inTransaction } from "@sharadox/database-web-library/transaction";
 import type { FileDatabase } from "@sharadox/file-web-library/file-database/type";
 import { fileKey } from "@sharadox/file-web-library/file-key";
 import type { FileFilter, FileRecording, StoredFile } from "@sharadox/file-web-library/file-record/type";
@@ -6,12 +7,6 @@ import type { FileServer } from "@sharadox/file-web-library/file-server/type";
 import { FILE_TYPES, fileTypeOf } from "@sharadox/file-web-library/file-type";
 import { identifierRowId } from "@sharadox/file-web-library/identifier-row";
 import { uuidList } from "@sharadox/file-web-library/uuid-list";
-
-/** Runs `work` in the transaction `database` already is, or a new one (Postgres transactions don't nest). */
-const inTransaction = <Schema, Result>(
-  database: Kysely<Schema>,
-  work: (transaction: Kysely<Schema>) => Promise<Result>,
-): Promise<Result> => (database.isTransaction ? work(database) : database.transaction().execute(work));
 
 /**
  * Records a file's row before its object is stored (no object is ever left without its row), all at once: its branch

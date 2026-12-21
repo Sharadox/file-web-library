@@ -15,8 +15,8 @@ importers:
         specifier: ^3.1194.0
         version: 3.1194.0
       '@sharadox/database-web-library':
-        specifier: 0.6.0-development.50
-        version: 0.6.0-development.50(@electric-sql/pglite@0.5.16)(eslint@9.39.5)
+        specifier: 0.7.0-development.53
+        version: 0.7.0-development.53(@electric-sql/pglite@0.5.16)(eslint@9.39.5)
       '@sharadox/interface-web-library':
         specifier: 0.5.0-development.43
         version: 0.5.0-development.43(kysely@0.28.21)(next@16.4.5(@babel/core@7.29.13)(@types/node@26.6.6)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(sass@1.108.2))(react@19.3.1)
@@ -785,8 +785,8 @@ packages:
   '@rolldown/pluginutils@1.1.1':
     resolution: {integrity: sha512-glFIJDvLNDtJhT9qrMFWLPbvS+skxgt4L0K8Ei2YtnhPysAJnsI7nyxSJxKj4ADeKX0OLjC4ntRkwpLOoS3rwA==}
 
-  '@sharadox/database-web-library@0.6.0-development.50':
-    resolution: {integrity: sha512-jdZBIDb7skK++QyUri/sVfNpPR0cZ4Z4z0yvhAJxePS7PGaqNx++hMx8hiYoAM818ax3Gd+i9FqrzSdMS3punw==}
+  '@sharadox/database-web-library@0.7.0-development.53':
+    resolution: {integrity: sha512-ods0i5pfSw0etdVYIvq8m4ZqRTvnibK5xqWu16b8NZNdUtFepkmEAd+cmEJCVcW0Nxm87dFmJ7DJiDVgl5CxYQ==}
     engines: {node: '>=26'}
     peerDependencies:
       '@electric-sql/pglite': ^0.5.16
@@ -2743,7 +2743,7 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.1': {}
 
-  '@sharadox/database-web-library@0.6.0-development.50(@electric-sql/pglite@0.5.16)(eslint@9.39.5)':
+  '@sharadox/database-web-library@0.7.0-development.53(@electric-sql/pglite@0.5.16)(eslint@9.39.5)':
     dependencies:
       '@aws-sdk/client-s3': 3.1194.0
       '@aws-sdk/credential-providers': 3.1194.0

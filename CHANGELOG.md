@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.1
+
+Transactions come from database-web-library's `inTransaction` (`transaction`, 0.7.0), not a private copy.
+
 ## 0.1.0
 
 The first version, taken out of account-web-library and grown for the platform:
