@@ -1,5 +1,6 @@
 import { isBranchName } from "@sharadox/file-web-library/branch-check";
 import {
+  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   ListObjectsV2Command,
@@ -7,16 +8,34 @@ import {
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { awsCredentialsProvider } from "@vercel/oidc-aws-credentials-provider";
 import type { AmazonS3FileStorageOptions } from "@sharadox/file-web-library/amazon-s3-file-storage/type";
 import type { FileStorage, ListedObject } from "@sharadox/file-web-library/file-storage/type";
+
+/** Objects are immutable (a new file gets a new key), so they are cached for a year. */
+const CACHE_CONTROL = "public, max-age=31536000, immutable";
+
+/** A key in a copy's source, each segment escaped. */
+const escapeKey = (key: string) => key.split("/").map(encodeURIComponent).join("/");
+
+/**
+ * A `Content-Disposition` to download as `name`: a plain-ASCII `filename` for old clients (anything else, quotes and
+ * backslashes as `_`) and the exact name as `filename*` (RFC 6266, RFC 8187).
+ */
+const attachment = (name: string) =>
+  `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, "_")}"; filename*=UTF-8''${encodeURIComponent(
+    name,
+  ).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`)}`;
 
 /**
  * Files in a private S3 bucket, reached with the deployment's own short-lived identity: the Vercel OIDC token is
  * exchanged for the role's credentials (no stored key). Keys are whole object keys (`fileKey`), so each branch's
  * files sit under its own folder (`<branch>/…`). The role needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on
  * the branch's objects and `s3:ListBucket` on its prefix (listing also makes a missing object read as missing, not
- * forbidden). Objects are immutable: a new file gets a new key, so they are cached for a year.
+ * forbidden). Objects are immutable: a new file gets a new key, so they are cached for a year. Upload addresses are
+ * presigned PUTs whose content type and length are signed (the bucket's CORS must allow the site's origin to PUT);
+ * checksums are computed only where S3 requires them, as a browser's upload carries none.
  *
  * @example
  * const storage = createAmazonS3FileStorage({ bucket: "luis-pires-decor-web-application", roleArn });
@@ -26,7 +45,12 @@ export function createAmazonS3FileStorage({
   region = "us-east-1",
   roleArn,
 }: AmazonS3FileStorageOptions): FileStorage {
-  const client = new S3Client({ region, credentials: awsCredentialsProvider({ roleArn }) });
+  const client = new S3Client({
+    region,
+    credentials: awsCredentialsProvider({ roleArn }),
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
+  });
   return {
     put: async (key, bytes, contentType) => {
       await client.send(
@@ -35,7 +59,19 @@ export function createAmazonS3FileStorage({
           Key: key,
           Body: bytes,
           ContentType: contentType,
-          CacheControl: "public, max-age=31536000, immutable",
+          CacheControl: CACHE_CONTROL,
+        }),
+      );
+    },
+    copy: async (from, to, contentType) => {
+      await client.send(
+        new CopyObjectCommand({
+          Bucket: bucket,
+          CopySource: `${bucket}/${escapeKey(from)}`,
+          Key: to,
+          MetadataDirective: "REPLACE",
+          ContentType: contentType,
+          CacheControl: CACHE_CONTROL,
         }),
       );
     },
@@ -58,11 +94,31 @@ export function createAmazonS3FileStorage({
         const page = await client.send(
           new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }),
         );
-        for (const object of page.Contents ?? []) listed.push({ key: object.Key!, lastModified: object.LastModified! });
+        for (const object of page.Contents ?? [])
+          listed.push({ key: object.Key!, lastModified: object.LastModified!, byteSize: object.Size! });
         token = page.IsTruncated ? page.NextContinuationToken : undefined;
       } while (token);
       return listed;
     },
+    createUploadAddress: async (key, { contentType, byteSize, expiresInSeconds }) => ({
+      url: await getSignedUrl(
+        client,
+        new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: contentType, ContentLength: byteSize }),
+        { expiresIn: expiresInSeconds, signableHeaders: new Set(["content-type", "content-length"]) },
+      ),
+      method: "PUT",
+      headers: { "content-type": contentType },
+    }),
+    createReadAddress: (key, { expiresInSeconds, downloadName }) =>
+      getSignedUrl(
+        client,
+        new GetObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          ...(downloadName ? { ResponseContentDisposition: attachment(downloadName) } : {}),
+        }),
+        { expiresIn: expiresInSeconds },
+      ),
   };
 }
 

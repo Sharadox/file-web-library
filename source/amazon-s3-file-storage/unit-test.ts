@@ -19,10 +19,12 @@ vi.mock("@aws-sdk/client-s3", () => {
     GetObjectCommand: command("get"),
     DeleteObjectCommand: command("delete"),
     ListObjectsV2Command: command("list"),
+    CopyObjectCommand: command("copy"),
     NoSuchKey,
     S3Client: class {
       constructor(configuration: Record<string, unknown>) {
-        clients.push(configuration);
+        clients.push(this as unknown as Record<string, unknown>);
+        Object.assign(this, { configuration });
       }
       async send(command: { name: string; input: Record<string, unknown> }) {
         sent.push(command);
@@ -33,6 +35,8 @@ vi.mock("@aws-sdk/client-s3", () => {
         }
         const key = String(command.input.Key);
         if (command.name === "put") stored.set(key, command.input.Body as Uint8Array);
+        if (command.name === "copy")
+          stored.set(key, stored.get(String(command.input.CopySource).split("/").slice(1).join("/"))!);
         if (command.name === "delete") stored.delete(key);
         if (command.name === "list") {
           const keys = [...stored.keys()].filter((key) => key.startsWith(String(command.input.Prefix))).sort();
@@ -40,7 +44,10 @@ vi.mock("@aws-sdk/client-s3", () => {
           const page = keys.slice(start, start + 2);
           const more = start + 2 < keys.length;
           return {
-            Contents: page.length === 0 ? undefined : page.map((Key) => ({ Key, LastModified: new Date(1_000) })),
+            Contents:
+              page.length === 0
+                ? undefined
+                : page.map((Key) => ({ Key, LastModified: new Date(1_000), Size: stored.get(Key)!.length })),
             IsTruncated: more,
             NextContinuationToken: more ? String(start + 2) : undefined,
           };
@@ -55,6 +62,19 @@ vi.mock("@aws-sdk/client-s3", () => {
     },
   };
 });
+vi.mock("@aws-sdk/s3-request-presigner", () => ({
+  getSignedUrl: async (
+    client: unknown,
+    command: { name: string; input: Record<string, unknown> },
+    options: { expiresIn: number; signableHeaders?: Set<string> },
+  ) =>
+    `https://signed.invalid/${command.name}?${new URLSearchParams({
+      input: JSON.stringify(command.input),
+      expiresIn: String(options.expiresIn),
+      signed: [...(options.signableHeaders ?? [])].join(","),
+      client: String(clients.includes(client as Record<string, unknown>)),
+    })}`,
+}));
 vi.mock("@vercel/oidc-aws-credentials-provider", () => ({
   awsCredentialsProvider: (options: { roleArn: string }) => ({ provider: options.roleArn }),
 }));
@@ -69,10 +89,17 @@ beforeEach(() => {
 
 const roleArn = "arn:aws:iam::123456789012:role/sharadox/storage/luis-pires-decor";
 const key = "development/account/avatar/0193.png";
+/** The client: the role's credentials, and checksums only where S3 requires them (a browser's upload has none). */
+const CLIENT = {
+  region: "us-east-1",
+  credentials: { provider: roleArn },
+  requestChecksumCalculation: "WHEN_REQUIRED",
+  responseChecksumValidation: "WHEN_REQUIRED",
+};
 
 test("stores, reads and deletes objects in the Application's bucket through the deployment's own role", async () => {
   const storage = createAmazonS3FileStorage({ bucket: "luis-pires-decor-web-application", roleArn });
-  expect(clients[0]).toEqual({ region: "us-east-1", credentials: { provider: roleArn } });
+  expect(clients[0]!.configuration).toEqual(CLIENT);
   await storage.put(key, new Uint8Array([1, 2]), "image/png");
   expect(sent[0]).toEqual({
     name: "put",
@@ -105,12 +132,16 @@ test("lists every object under a prefix, page by page", async () => {
     { Bucket: "b", Prefix: "x.development/", ContinuationToken: "2" },
     { Bucket: "b", Prefix: "x.development/", ContinuationToken: "4" },
   ]);
-  expect((await storage.list("development/"))[0]).toEqual({ key: "development/a.png", lastModified: new Date(1_000) });
+  expect((await storage.list("development/"))[0]).toEqual({
+    key: "development/a.png",
+    lastModified: new Date(1_000),
+    byteSize: 1,
+  });
 });
 
 test("another region when configured; other errors are thrown", async () => {
   const storage = createAmazonS3FileStorage({ bucket: "b", region: "eu-west-1", roleArn });
-  expect(clients[0]).toMatchObject({ region: "eu-west-1" });
+  expect(clients[0]!.configuration).toMatchObject({ region: "eu-west-1" });
   failure.next = new Error("denied");
   await expect(storage.get(key)).rejects.toThrow("denied");
 });
@@ -121,7 +152,7 @@ test("reads its bucket, region and role from the environment, naming what is mis
     FILE_STORAGE_AMAZON_S3_REGION: "us-east-1",
     FILE_STORAGE_AMAZON_S3_ROLE: roleArn,
   });
-  expect(clients[0]).toEqual({ region: "us-east-1", credentials: { provider: roleArn } });
+  expect(clients[0]!.configuration).toEqual(CLIENT);
   expect(() =>
     amazonS3FileStorageFromEnvironment({
       FILE_STORAGE_AMAZON_S3_BUCKET: "b",
@@ -145,4 +176,77 @@ test("the branch the files belong to: FILE_STORAGE_BRANCH, else the deployment's
   delete process.env.FILE_STORAGE_BRANCH;
   delete process.env.VERCEL_GIT_COMMIT_REF;
   expect(() => fileStorageBranch()).toThrow("must be a branch name");
+});
+
+test("copies an object inside the bucket, with the type given and the same caching", async () => {
+  const storage = createAmazonS3FileStorage({ bucket: "b", roleArn });
+  await storage.put("development/platform/upload/1", new Uint8Array([7]), "image/jpeg");
+  await storage.copy("development/platform/upload/1", "development/platform/item-photo/1.jpg", "image/jpeg");
+  expect(sent[1]).toEqual({
+    name: "copy",
+    input: {
+      Bucket: "b",
+      CopySource: "b/development/platform/upload/1",
+      Key: "development/platform/item-photo/1.jpg",
+      MetadataDirective: "REPLACE",
+      ContentType: "image/jpeg",
+      CacheControl: "public, max-age=31536000, immutable",
+    },
+  });
+  expect(stored.get("development/platform/item-photo/1.jpg")).toEqual(new Uint8Array([7]));
+});
+
+test("a key with characters to escape is escaped in the copy's source", async () => {
+  const storage = createAmazonS3FileStorage({ bucket: "b", roleArn });
+  stored.set("a b/c", new Uint8Array([1]));
+  await storage.copy("a b/c", "d", "image/png");
+  expect(sent[0]!.input.CopySource).toBe("b/a%20b/c");
+});
+
+test("a presigned address to upload to: its type and length signed, so S3 takes nothing else", async () => {
+  const storage = createAmazonS3FileStorage({ bucket: "b", roleArn });
+  const address = await storage.createUploadAddress("development/platform/upload/1", {
+    contentType: "image/heic",
+    byteSize: 3_000_000,
+    expiresInSeconds: 900,
+  });
+  expect(address.method).toBe("PUT");
+  expect(address.headers).toEqual({ "content-type": "image/heic" });
+  const url = new URL(address.url);
+  expect(url.pathname).toBe("/put");
+  expect(JSON.parse(url.searchParams.get("input")!)).toEqual({
+    Bucket: "b",
+    Key: "development/platform/upload/1",
+    ContentType: "image/heic",
+    ContentLength: 3_000_000,
+  });
+  expect(url.searchParams.get("expiresIn")).toBe("900");
+  expect(url.searchParams.get("signed")).toBe("content-type,content-length");
+  expect(url.searchParams.get("client")).toBe("true");
+});
+
+test("a presigned address to read from, as a download with its name when asked", async () => {
+  const storage = createAmazonS3FileStorage({ bucket: "b", roleArn });
+  const read = new URL(await storage.createReadAddress("k.png", { expiresInSeconds: 300 }));
+  expect(read.pathname).toBe("/get");
+  expect(JSON.parse(read.searchParams.get("input")!)).toEqual({ Bucket: "b", Key: "k.png" });
+  expect(read.searchParams.get("expiresIn")).toBe("300");
+  const download = new URL(
+    await storage.createReadAddress("k.pdf", { expiresInSeconds: 60, downloadName: 'Order "1" ç.pdf' }),
+  );
+  expect(JSON.parse(download.searchParams.get("input")!)).toEqual({
+    Bucket: "b",
+    Key: "k.pdf",
+    ResponseContentDisposition: `attachment; filename="Order _1_ _.pdf"; filename*=UTF-8''Order%20%221%22%20%C3%A7.pdf`,
+  });
+});
+
+test("a download name's characters RFC 8187 doesn't allow bare are escaped too", async () => {
+  const storage = createAmazonS3FileStorage({ bucket: "b", roleArn });
+  const download = new URL(
+    await storage.createReadAddress("k.pdf", { expiresInSeconds: 60, downloadName: "it's (1)*.pdf" }),
+  );
+  expect(JSON.parse(download.searchParams.get("input")!).ResponseContentDisposition).toBe(
+    `attachment; filename="it's (1)*.pdf"; filename*=UTF-8''it%27s%20%281%29%2A.pdf`,
+  );
 });
