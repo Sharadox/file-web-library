@@ -24,3 +24,29 @@ export function fileKeyPrefix(branch: string): string {
   if (!isBranchName(branch)) throw new Error(`"${branch}" is not a branch name`);
   return `${branch}/`;
 }
+
+/** An area: lowercase words of letters and digits joined by single `-` (`account`, `platform`). */
+const AREA = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+
+/**
+ * The prefix of every object of an area under a branch (`<branch>/<area>/`), so a listing or deletion never reaches
+ * another application's objects in a shared bucket; throws for anything that isn't a branch name or an area.
+ *
+ * @example
+ * fileAreaPrefix("x.development", "platform"); // "x.development/platform/"
+ */
+export function fileAreaPrefix(branch: string, area: string): string {
+  if (!AREA.test(area)) throw new Error(`"${area}" is not an area`);
+  return `${fileKeyPrefix(branch)}${area}/`;
+}
+
+/**
+ * The quarantine key a browser uploads to before the upload is checked: `<branch>/<area>/upload/<upload id>`, with
+ * no extension (its type isn't known yet).
+ *
+ * @example
+ * uploadKey({ branch: "development", area: "platform", uploadId }); // "development/platform/upload/0193…"
+ */
+export function uploadKey({ branch, area, uploadId }: { branch: string; area: string; uploadId: string }): string {
+  return `${branch}/${area}/upload/${uploadId}`;
+}
