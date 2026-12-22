@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.4
+
+`createUpload` joins the transaction its database is already in (as `insertFile` does), so an application's operation can start an upload inside its own transaction.
+
 ## 0.1.3
 
 Moves to interface-web-library 0.5.2-development.50 (Card and EditablePanel wrap their actions on narrow screens; FilterBar wraps), the one interface build every site shares.
