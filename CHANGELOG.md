@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.3
+
+Moves to interface-web-library 0.5.2-development.50 (Card and EditablePanel wrap their actions on narrow screens; FilterBar wraps), the one interface build every site shares.
+
 ## 0.1.2
 
 database-web-library 0.8.0's development build, the one account-web-library uses, and its `databaseErrorCode` in `removeFiles` instead of reading the code by hand; kysely from ^0.28.20 like the account library, so a site holds one copy.
