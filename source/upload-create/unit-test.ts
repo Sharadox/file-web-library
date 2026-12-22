@@ -81,3 +81,19 @@ test("refuses at once what could never pass: no bytes, too many, a type not allo
   );
   expect(rows[0]!.count).toBe(0);
 });
+
+test("joins a transaction already open, so an application's operation can start an upload in its own", async () => {
+  const { server } = context;
+  await expect(
+    server.database.transaction().execute(async (transaction) => {
+      const upload = await createUpload(
+        { ...server, database: transaction },
+        { declaredType: "image/jpeg", fileName: "a.jpg", byteSize: 10, ...PHOTOS },
+      );
+      expect(upload.created).toBe(true);
+      throw new Error("rolled back");
+    }),
+  ).rejects.toThrow("rolled back");
+  const { rows } = await sql`select id from upload`.execute(server.database);
+  expect(rows).toEqual([]);
+});

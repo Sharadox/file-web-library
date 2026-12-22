@@ -1,4 +1,5 @@
 import type { Kysely } from "kysely";
+import { inTransaction } from "@sharadox/database-web-library/transaction";
 import type { FileDatabase } from "@sharadox/file-web-library/file-database/type";
 import { uploadKey } from "@sharadox/file-web-library/file-key";
 import type { FileServer } from "@sharadox/file-web-library/file-server/type";
@@ -16,7 +17,7 @@ const EXPIRES_IN_SECONDS = 900;
  * its type's extensions), records the upload, and answers a presigned address to its quarantine key
  * (`<branch>/<area>/upload/<id>`) that takes exactly the declared type and size. The browser sends the bytes there
  * itself, then asks for `completeUpload`, which checks them for real; whatever isn't completed is swept after a day
- * (`sweepUploads`).
+ * (`sweepUploads`). Joins the transaction `server.database` is in, if one.
  *
  * @example
  * const upload = await createUpload(server, { declaredType: file.type, fileName: file.name, byteSize: file.size, types: ["jpeg", "heic"] });
@@ -46,7 +47,7 @@ export async function createUpload<Schema extends FileDatabase>(
   if (dot < 0 || !type.fileNameExtensions.includes(fileName.slice(dot + 1).toLowerCase()))
     return { created: false, reason: "extension" };
   const database = server.database as unknown as Kysely<FileDatabase>;
-  const { id } = await database.transaction().execute(async (transaction) => {
+  const { id } = await inTransaction(database, async (transaction) => {
     return transaction
       .insertInto("upload")
       .values({
