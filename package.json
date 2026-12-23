@@ -1,6 +1,6 @@
 {
   "name": "@sharadox/file-web-library",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine, and the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).",
   "private": false,
   "license": "SEE LICENSE IN LICENSE.md",
@@ -70,7 +70,7 @@
     "@aws-sdk/client-s3": "^3.1194.0",
     "@aws-sdk/s3-request-presigner": "^3.1194.0",
     "@sharadox/database-web-library": "0.8.1-development.60",
-    "@sharadox/interface-web-library": "0.5.5-development.59",
+    "@sharadox/interface-web-library": "0.5.6-development.63",
     "@sharadox/web-library": "0.12.1-development.75",
     "@vercel/oidc-aws-credentials-provider": "^3.3.25",
     "kysely": "^0.28.20",
