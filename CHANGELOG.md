@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.6
+
+FileLink (a link to a stored file that never prefetches) and isFileAddress, moved here from platform-web-library and referral-web-library.
+
 ## 0.1.5
 
 interface-web-library 0.5.3: one copy.

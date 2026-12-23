@@ -26,7 +26,7 @@ pnpm add @sharadox/file-web-library
 
 It needs `kysely`, `@sharadox/database-web-library` (migrations, audit and type checks) and, for the S3 storage,
 `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner` and `@vercel/oidc-aws-credentials-provider` (its dependencies).
-`FileDrop` needs React, Next.js and `@sharadox/interface-web-library`. Tests that start a database need
+`FileDrop` and `FileLink` need React, Next.js and `@sharadox/interface-web-library`. Tests that start a database need
 `@electric-sql/pglite` (a development dependency).
 
 ## Configuration
@@ -135,6 +135,8 @@ application shows HEIC files as downloads, or converts photos in the browser bef
 | `file-send`       | `sendFile(address, file, { onProgress?, signal? })` (browser): the PUT with its progress.                                                                                                                                                                          |
 | `file-upload`     | `uploadFile(file, { createUpload, completeUpload }, { onProgress?, signal?, send? })` (browser) → `{ uploaded: true, file }` or `{ uploaded: false, reason }`.                                                                                                     |
 | `file-drop`       | `FileDrop` (client component): a zone files are dropped on or chosen in, each uploaded with its progress bar, every result a notification (inside interface-web-library's `ToastProvider`).                                                                        |
+| `file-link`       | `FileLink` (`ButtonLinkProperties`): next/link's `Link` that never prefetches, for links to stored files (`/file/<id>.pdf`), whose redirect to storage a prefetch can't follow (CORS); for `Button`'s `link`.                                                      |
+| `file-address`    | `isFileAddress(href)`: whether an address is a stored file's (`/file/…`), so its link is drawn with `FileLink`.                                                                                                                                                    |
 
 ### Tests
 
