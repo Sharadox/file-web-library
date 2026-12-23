@@ -1,6 +1,6 @@
 {
   "name": "@sharadox/file-web-library",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine, and the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).",
   "private": false,
   "license": "SEE LICENSE IN LICENSE.md",
@@ -36,9 +36,13 @@
     "access": "public"
   },
   "peerDependencies": {
+    "next": ">=16",
     "react": ">=19"
   },
   "peerDependenciesMeta": {
+    "next": {
+      "optional": true
+    },
     "react": {
       "optional": true
     }
