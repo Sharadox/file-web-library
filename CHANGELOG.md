@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.8
+
+Uses the newest development builds (web-library 0.12.1-development.75, interface-web-library 0.5.5-development.59 and the libraries below them), so the Luis Pires Decor sites install one copy of each.
+
 ## 0.1.7
 
 Uses interface-web-library 0.5.4-development.56, so the platform installs one copy of it.
