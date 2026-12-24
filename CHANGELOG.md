@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.11
+
+interface-web-library 0.5.9: notifications above dialogs.
+
 ## 0.1.10
 
 Built with interface-web-library 0.5.8-development.69.
