@@ -1,0 +1,10 @@
+// The look of the file pieces, from the custom properties interface-web-library's `InterfaceTheme` sets, each with
+// the same plain default, so they wear the application's colors and corners.
+
+$surface: var(--interface-surface, #f6f6f6);
+$text: var(--interface-text, #111111);
+$soft: var(--interface-text-soft, #5e5e5e);
+$line: var(--interface-line, #e5e5e5);
+$accent: var(--interface-accent, #111111);
+$radius: var(--interface-radius, 12px);
+$ease: cubic-bezier(0.2, 0, 0, 1);
