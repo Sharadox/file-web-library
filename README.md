@@ -26,7 +26,7 @@ pnpm add @sharadox/file-web-library
 
 It needs `kysely`, `@sharadox/database-web-library` (migrations, audit and type checks) and, for the S3 storage,
 `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner` and `@vercel/oidc-aws-credentials-provider` (its dependencies).
-`FileDrop` and `FileLink` need React, Next.js and `@sharadox/interface-web-library`. Tests that start a database need
+`FileDrop` and `FileLink` need React, Next.js and `@sharadox/interface-web-library` (0.7, installed with it, so applications share one copy). Tests that start a database need
 `@electric-sql/pglite` (a development dependency).
 
 ## Configuration
