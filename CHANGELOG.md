@@ -2,6 +2,10 @@
 
 What changed in each version of `@sharadox/file-web-library`, newest first.
 
+## 0.1.17
+
+Documentation from its JSDoc: documentation.json, llms.txt and a short README, written by documentation-generate; a shorter agent guide.
+
 ## 0.1.16
 
 Requires interface-web-library ^0.7.1 (was ^0.6.4), so applications on interface 0.7 install one copy of it. No API change: interface 0.7 only added EncryptionBadge.

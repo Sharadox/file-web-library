@@ -1,0 +1,2387 @@
+{
+  "name": "@sharadox/file-web-library",
+  "description": "Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine, and the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).",
+  "homepage": "https://sharadox.com/en/documentation/file-web-library",
+  "install": "pnpm add @sharadox/file-web-library",
+  "guide": "Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine,\nand the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).\n\n- **Storage:** a `FileStorage` (S3 through the deployment's own role with no stored key, or memory for tests) that\n  stores, reads, copies, lists and deletes objects, and gives presigned addresses to upload to and read from.\n- **Keys:** every object's key is `<branch>/<area>/<thing>/<UUIDv7>.<extension>`, derived from its row\n  (`index/platform/item-photo/0193….heic`); each branch, and each application's area, has its own prefix.\n- **Rows first, objects first:** a file's row is written before its object is stored, and its object is deleted\n  (and confirmed gone) before its row. Every object has a row; a row another row keeps (`RESTRICT`) stops a\n  deletion before any object goes.\n- **Checks in code,** whatever the browser checked: the type from the content (magic bytes), the declared type and\n  the name's extension, the byte limit, no polyglot, the image decoded whole within its width, height and pixel\n  limits (sharp), SVGs with nothing that runs or loads, PDFs with no JavaScript, launch or open actions, embedded\n  files or encryption (`checkPdf`), HEIC's size from its structure.\n- **Direct uploads:** a server function takes at most a few megabytes (Vercel's: 4.5 MB), so big photos go from the\n  browser straight to S3 through a presigned PUT into a quarantine key, then the server checks them and copies them\n  to their key (`createUpload`, `sendFile`, `completeUpload`, or all three with `uploadFile` and `FileDrop`).\n\n## Configuration\n\n### The tables\n\n`FILE_MIGRATIONS` (`/file-migration`) creates the tables in the application's schema. Apply them with\ndatabase-web-library's `migrate`, after the schema's own first migration has created the audit and type-count\nfunctions (`auditMigration`, `typeCountMigration`); their SQL names no schema, the search path picks it.\n\n| Table                                                                                              | Holds                                                                                                                                                      |\n| -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |\n| `file_branch`, `file_thing`                                                                        | The branches (`development`) and things (`item-photo`) files are stored under: rows by identifier, added the first time; `RESTRICT` while a file is there. |\n| `file`                                                                                             | Its branch, its thing and its size.                                                                                                                        |\n| `file_png`, `file_jpeg`, `file_gif`, `file_webp`, `file_avif`, `file_svg`, `file_heic`, `file_pdf` | Its type: exactly one row per file, checked at commit.                                                                                                     |\n| `file_original_name`                                                                               | The name it was uploaded with (only when it was uploaded).                                                                                                 |\n| `upload`                                                                                           | An upload not yet completed: its branch, declared type, file name and size. Swept after a day.                                                             |\n\nEvery table has a UUIDv7 `id` and the audit columns. What a file belongs to is the application's own table (a link\nsuch as `file_item (file_id, item_id)`), written in the same transaction through `insertFile`'s `link`; a document\nwith legal value refers to its file with `ON DELETE RESTRICT`, which `removeFiles` respects.\n\n```ts\nimport { migrate } from \"@sharadox/database-web-library/migration\";\nimport { FILE_MIGRATIONS } from \"@sharadox/file-web-library/file-migration\";\n\nawait migrate(database, [schemaMigration, ...FILE_MIGRATIONS], { table: \"platform_migration\" });\n```\n\n### The server\n\nEvery server function takes a `FileServer` (`/file-server/type`):\n\n```ts\nimport {\n  amazonS3FileStorageFromEnvironment,\n  fileStorageBranch,\n} from \"@sharadox/file-web-library/amazon-s3-file-storage\";\n\nconst server: FileServer<PlatformDatabase> = {\n  database, // Kysely, its search path at the schema the migrations were applied to\n  fileStorage: amazonS3FileStorageFromEnvironment(), // FILE_STORAGE_AMAZON_S3_BUCKET, _REGION, _ROLE\n  branch: fileStorageBranch(), // FILE_STORAGE_BRANCH, else VERCEL_GIT_COMMIT_REF\n  area: \"platform\", // the keys' second segment, the same for every file of the schema\n};\n```\n\nThe S3 role needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the branch's objects and `s3:ListBucket`\non its prefix. Direct uploads also need the bucket's CORS to allow the site's origin to `PUT` (with the\n`content-type` header).\n\n## Examples\n\nA direct upload, the server's two steps as server actions:\n\n```ts\n\"use server\";\nexport async function startPhotoUpload(file: UploadAnnouncement) {\n  return createUpload(server, { ...file, ...PHOTO_LIMITS });\n}\nexport async function completePhotoUpload(uploadId: string) {\n  return completeUpload(server, {\n    uploadId,\n    thing: \"item-photo\",\n    ...PHOTO_LIMITS,\n    link: (transaction, fileId) =>\n      transaction\n        .insertInto(\"file_item\")\n        .values({ file_id: fileId, item_id: itemId })\n        .execute()\n        .then(() => undefined),\n  });\n}\nconst PHOTO_LIMITS = {\n  types: [\"png\", \"jpeg\", \"webp\", \"avif\", \"gif\", \"heic\", \"pdf\"],\n  maximumBytes: 25 * 1024 * 1024,\n  maximumPdfBytes: 20 * 1024 * 1024,\n  maximumWidth: 12_000,\n  maximumHeight: 12_000,\n  maximumPixels: 144_000_000,\n} as const;\n```\n\n```tsx\n<FileDrop\n  accept=\"image/*,image/heic,application/pdf\"\n  multiple\n  words={words}\n  createUpload={startPhotoUpload}\n  completeUpload={completePhotoUpload}\n  onUploaded={(file) => add(file)}\n/>\n```\n\nThe daily maintenance:\n\n```ts\nawait sweepUploads(server);\nawait sweepOrphanFiles(server);\n```",
+  "modules": [
+    {
+      "name": "amazon-s3-file-storage",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createAmazonS3FileStorage",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/amazon-s3-file-storage",
+          "signatures": ["createAmazonS3FileStorage(properties: AmazonS3FileStorageOptions): FileStorage"],
+          "summary": "Files in a private S3 bucket, reached with the deployment's own short-lived identity: the Vercel OIDC token is\nexchanged for the role's credentials (no stored key). Keys are whole object keys (`fileKey`), so each branch's\nfiles sit under its own folder (`<branch>/…`). The role needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on\nthe branch's objects and `s3:ListBucket` on its prefix (listing also makes a missing object read as missing, not\nforbidden). Objects are immutable: a new file gets a new key, so they are cached for a year. Upload addresses are\npresigned PUTs whose content type and length are signed (the bucket's CORS must allow the site's origin to PUT);\nchecksums are computed only where S3 requires them, as a browser's upload carries none.",
+          "examples": [
+            "const storage = createAmazonS3FileStorage({ bucket: \"luis-pires-decor-web-application\", roleArn });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "amazonS3FileStorageFromEnvironment",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/amazon-s3-file-storage",
+          "signatures": [
+            "amazonS3FileStorageFromEnvironment(environment?: Record<string, string | undefined>): FileStorage"
+          ],
+          "summary": "The Application's S3 file storage, configured by the deployment's environment: `FILE_STORAGE_AMAZON_S3_BUCKET`\n(the bucket is the Application, for example `luis-pires-decor-web-application`), `FILE_STORAGE_AMAZON_S3_REGION`\n(`us-east-1`) and `FILE_STORAGE_AMAZON_S3_ROLE` (the role taken with the Vercel OIDC identity). Throws naming the\nfirst one missing.",
+          "examples": ["const fileStorage = amazonS3FileStorageFromEnvironment();"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "fileStorageBranch",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/amazon-s3-file-storage",
+          "signatures": ["fileStorageBranch(environment?: Record<string, string | undefined>): string"],
+          "summary": "The git branch a deployment's files belong to, for the account server's `application.branch`: `FILE_STORAGE_BRANCH`,\nelse `VERCEL_GIT_COMMIT_REF` (the branch Vercel built: `index`, `development`, `<feature>.development`), validated\nas a branch name (anything else throws).",
+          "examples": [
+            "const server = { …, application: { identifier: \"luis-pires-decor\", branch: fileStorageBranch() } };"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "AmazonS3FileStorageOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/amazon-s3-file-storage/type",
+          "signatures": ["interface AmazonS3FileStorageOptions"],
+          "summary": "Where an Application's files are kept in S3.",
+          "examples": [],
+          "members": [
+            {
+              "name": "bucket",
+              "type": "string",
+              "optional": false,
+              "summary": "The bucket, which is the Application (`luis-pires-decor-web-application`).",
+              "default": ""
+            },
+            {
+              "name": "region",
+              "type": "string",
+              "optional": true,
+              "summary": "`us-east-1` by default.",
+              "default": ""
+            },
+            {
+              "name": "roleArn",
+              "type": "string",
+              "optional": false,
+              "summary": "The role the deployment takes with its own Vercel OIDC identity (no stored key).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "branch-check",
+      "summary": "",
+      "exports": [
+        {
+          "name": "isBranchName",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/branch-check",
+          "signatures": ["isBranchName(text: string): boolean"],
+          "summary": "Whether text is a git branch name as the workspace names them (`index`, `development`, `<feature>.development`):\nlowercase letters and digits joined by single `.` or `-`, at most 100 characters (the database checks the same).\nFiles are stored under their branch, so a branch name is also an object key's first segment.",
+          "examples": ["isBranchName(\"punishment.development\"); // true\nisBranchName(\"../index\"); // false"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "branch-file-delete",
+      "summary": "",
+      "exports": [
+        {
+          "name": "deleteBranchFiles",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/branch-file-delete",
+          "signatures": [
+            "deleteBranchFiles(server: FileServer<Schema>, properties: { branch: string }): Promise<BranchFileDelete>"
+          ],
+          "summary": "Deletes everything a deleted git branch stored in the server's area, for the site to call when a branch goes:\nevery file through `removeFiles` (objects first, confirmed gone, then the rows), every upload (its object, then its\nrow), then any object still under `<branch>/<area>/`, confirmed by listing again, and last the branch's row.\nAnother application's objects in the same bucket (another area) are left to it. Refuses anything that isn't a\nbranch name, `index`, `development` and the server's own branch.",
+          "examples": ["const result = await deleteBranchFiles(server, { branch: \"punishment.development\" });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "BranchFileDelete",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/branch-file-delete/type",
+          "signatures": [
+            "type BranchFileDelete = { deleted: true; files: number; uploads: number; objects: number } | { deleted: false; reason: \"branch-invalid\" | \"branch-protected\" | \"file-storage\" | \"file-ke…"
+          ],
+          "summary": "What deleting a branch's files came to.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-address",
+      "summary": "",
+      "exports": [
+        {
+          "name": "isFileAddress",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-address",
+          "signatures": ["isFileAddress(href: string): boolean"],
+          "summary": "Whether an address is a stored file's (`/file/…`, the application's route that redirects to storage), which a link\nmust never prefetch (draw it with `FileLink`).",
+          "examples": ["isFileAddress(\"/file/018f….pdf\"); // true\nisFileAddress(\"/en/work/1\"); // false"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-database",
+      "summary": "",
+      "exports": [
+        {
+          "name": "Audit",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface Audit"],
+          "summary": "The audit columns every table has (database-web-library's `audit_columns`): when the row was made and by whom, and\nwhen and by whom it was last changed (empty until the first update).",
+          "examples": [],
+          "members": [
+            {
+              "name": "created_at",
+              "type": "ColumnType<Date, Date | undefined, Date>",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "created_by",
+              "type": "Actor",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "last_updated_at",
+              "type": "ColumnType<Date | null, never, never>",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "last_updated_by",
+              "type": "ColumnType<string | null, never, never>",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "IdentifierTable",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface IdentifierTable extends Audit"],
+          "summary": "A row named by its identifier, unique without regard to case: a git branch (`development`) or a thing (`job-file`).",
+          "examples": [],
+          "members": [
+            {
+              "name": "id",
+              "type": "Id",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "identifier",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileTable",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface FileTable extends Audit"],
+          "summary": "A stored file: its object is in storage at the key derived from this row, its branch, its thing and its type\n(exactly one type row, checked at commit): `<branch>/<area>/<thing>/<id>.<extension>`.",
+          "examples": [],
+          "members": [
+            {
+              "name": "id",
+              "type": "Id",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_branch_id",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_thing_id",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "byte_size",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileRowTable",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface FileRowTable extends Audit"],
+          "summary": "A row giving a file one value (its type, or its original name), unique per file.",
+          "examples": [],
+          "members": [
+            {
+              "name": "id",
+              "type": "Id",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_id",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileOriginalNameTable",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface FileOriginalNameTable extends FileRowTable"],
+          "summary": "The name a file was uploaded with (none: made by the application, such as a PDF it rendered).",
+          "examples": [],
+          "members": [
+            {
+              "name": "name",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "UploadTable",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface UploadTable extends Audit"],
+          "summary": "An upload not yet completed: the browser sends its bytes to the quarantine key `<branch>/<area>/upload/<id>`, and\n`completeUpload` checks them before they become a file. Swept after a day.",
+          "examples": [],
+          "members": [
+            {
+              "name": "id",
+              "type": "Id",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_branch_id",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "declared_type",
+              "type": "string",
+              "optional": false,
+              "summary": "The media type the browser declared, which the upload address signs.",
+              "default": ""
+            },
+            {
+              "name": "file_name",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "byte_size",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileDatabase",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-database/type",
+          "signatures": ["interface FileDatabase"],
+          "summary": "The tables of file-web-library, in the schema its migrations were applied to.",
+          "examples": [],
+          "members": [
+            {
+              "name": "file_branch",
+              "type": "IdentifierTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_thing",
+              "type": "IdentifierTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file",
+              "type": "FileTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_png",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_jpeg",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_gif",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_webp",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_avif",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_svg",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_heic",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_pdf",
+              "type": "FileRowTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "file_original_name",
+              "type": "FileOriginalNameTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "upload",
+              "type": "UploadTable",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-delete",
+      "summary": "",
+      "exports": [
+        {
+          "name": "removeFiles",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-delete",
+          "signatures": [
+            "removeFiles(server: FileServer<Schema>, properties: { fileIds: readonly string[] }): Promise<FileDelete>"
+          ],
+          "summary": "Removes files the only safe way, in its own transaction: first their rows are deleted (with their type rows, their\noriginal names and every row that goes with them), so a row that must keep a file (`RESTRICT`) stops everything\nbefore any object goes (`file-kept`); then each object, confirmed gone (read back after deleting it); one still\nthere undoes the transaction (`file-storage`), so every row stays to try again. Only then is it committed. A\nstorage that fails throws, and the rows stay too. Every deletion of files goes through here.",
+          "examples": [
+            "const removal = await removeFiles(server, { fileIds: [photo.fileId] });\nif (!removal.removed) return { reason: removal.reason };"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileDelete",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/file-delete/type",
+          "signatures": [
+            "type FileDelete = { removed: true; count: number } | { removed: false; reason: \"file-storage\" | \"file-kept\" }"
+          ],
+          "summary": "What removing files came to: how many were removed; or `file-storage`: an object was still there after deleting\nit; or `file-kept`: another row keeps one of the files (`RESTRICT`, such as a document with legal value). Either\nway every row stays (and in `file-kept`, every object too), to try again.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-drop",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FileDrop",
+          "kind": "component",
+          "import": "@sharadox/file-web-library/file-drop",
+          "signatures": ["FileDrop(properties: FileDropProperties): Element"],
+          "summary": "Where files are added: dropped on the zone or chosen with its button, each uploaded the direct way (`uploadFile`:\nthe server starts it, the browser sends the bytes to the storage, the server checks and completes it), one after\nanother, each with its progress bar. Every result is a notification (done, a refusal explained, a failure), and\neach stored file is handed to `onUploaded`.",
+          "examples": [
+            "<FileDrop accept=\"image/jpeg,image/heic,application/pdf\" multiple words={words}\n  createUpload={startPhotoUpload} completeUpload={completePhotoUpload} onUploaded={(file) => add(file)} />"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileDropWords",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-drop/type",
+          "signatures": ["interface FileDropWords"],
+          "summary": "What a file drop says, in the reader's language, Title Case where it names.",
+          "examples": [],
+          "members": [
+            {
+              "name": "title",
+              "type": "string",
+              "optional": false,
+              "summary": "The zone's name (\"Add Photos\").",
+              "default": ""
+            },
+            {
+              "name": "hint",
+              "type": "string",
+              "optional": false,
+              "summary": "What to do (\"Drop photos or PDFs here, or choose them.\").",
+              "default": ""
+            },
+            {
+              "name": "choose",
+              "type": "string",
+              "optional": false,
+              "summary": "The button that opens the file picker (\"Choose Files\").",
+              "default": ""
+            },
+            {
+              "name": "done",
+              "type": "string",
+              "optional": false,
+              "summary": "Said once a file is stored (\"Uploaded.\").",
+              "default": ""
+            },
+            {
+              "name": "failed",
+              "type": "string",
+              "optional": false,
+              "summary": "Said when an upload failed without an answer (offline, a crash).",
+              "default": ""
+            },
+            {
+              "name": "explain",
+              "type": "(reason: string): string",
+              "optional": false,
+              "summary": "The words of a refusal's reason (`size`, `type`, `send`, `unsafe`…).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileDropProperties",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-drop/type",
+          "signatures": ["interface FileDropProperties extends UploadActions"],
+          "summary": "The server's two steps of a direct upload, as server actions (or API calls).",
+          "examples": [],
+          "members": [
+            {
+              "name": "accept",
+              "type": "string",
+              "optional": false,
+              "summary": "The file picker's `accept` (\"image/jpeg,image/heic,application/pdf\"); the server checks again whatever it says.",
+              "default": ""
+            },
+            {
+              "name": "multiple",
+              "type": "boolean",
+              "optional": true,
+              "summary": "Several files at once.",
+              "default": ""
+            },
+            {
+              "name": "disabled",
+              "type": "boolean",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "words",
+              "type": "FileDropWords",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "onUploaded",
+              "type": "(file: StoredFile): void",
+              "optional": true,
+              "summary": "Called with each file once it is stored.",
+              "default": ""
+            },
+            {
+              "name": "send",
+              "type": "(address: UploadAddress, file: Blob, options: FileSendOptions) => Promise<boolean>",
+              "optional": true,
+              "summary": "How the bytes travel (`sendFile` by default; tests give their own).",
+              "default": ""
+            },
+            {
+              "name": "className",
+              "type": "string",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-key",
+      "summary": "",
+      "exports": [
+        {
+          "name": "fileKey",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-key",
+          "signatures": ["fileKey(properties: FileKeyParts): string"],
+          "summary": "The key of a file's object in the Application's bucket (named after the Application), derived from its row:\n`<branch>/<area>/<thing>/<file id>.<extension>`.",
+          "examples": [
+            "fileKey({ branch: \"index\", area: \"account\", thing: \"avatar\", fileId, extension: \"png\" });\n// \"index/account/avatar/0193….png\""
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "fileKeyPrefix",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-key",
+          "signatures": ["fileKeyPrefix(branch: string): string"],
+          "summary": "The prefix of every object stored under a branch (`<branch>/`); throws for anything that isn't a branch name, so\na listing or deletion never reaches beyond one branch.",
+          "examples": ["fileKeyPrefix(\"x.development\"); // \"x.development/\""],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "fileAreaPrefix",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-key",
+          "signatures": ["fileAreaPrefix(branch: string, area: string): string"],
+          "summary": "The prefix of every object of an area under a branch (`<branch>/<area>/`), so a listing or deletion never reaches\nanother application's objects in a shared bucket; throws for anything that isn't a branch name or an area.",
+          "examples": ["fileAreaPrefix(\"x.development\", \"platform\"); // \"x.development/platform/\""],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "uploadKey",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-key",
+          "signatures": ["uploadKey(properties: { branch: string; area: string; uploadId: string }): string"],
+          "summary": "The quarantine key a browser uploads to before the upload is checked: `<branch>/<area>/upload/<upload id>`, with\nno extension (its type isn't known yet).",
+          "examples": [
+            "uploadKey({ branch: \"development\", area: \"platform\", uploadId }); // \"development/platform/upload/0193…\""
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileKeyParts",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-key/type",
+          "signatures": ["interface FileKeyParts"],
+          "summary": "What an object's key is made of (the bucket is the Application's, named after it).",
+          "examples": [],
+          "members": [
+            {
+              "name": "branch",
+              "type": "string",
+              "optional": false,
+              "summary": "The git branch it was stored under (`index`, `development`, `<feature>.development`).",
+              "default": ""
+            },
+            {
+              "name": "area",
+              "type": "string",
+              "optional": false,
+              "summary": "The area of the application (`account`).",
+              "default": ""
+            },
+            {
+              "name": "thing",
+              "type": "string",
+              "optional": false,
+              "summary": "The thing in the area (`avatar`).",
+              "default": ""
+            },
+            {
+              "name": "fileId",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "extension",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-link",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FileLink",
+          "kind": "component",
+          "import": "@sharadox/file-web-library/file-link",
+          "signatures": ["FileLink(properties: ButtonLinkProperties): Element"],
+          "summary": "A link to a stored file (`/file/<id>.pdf`, a document to download): next/link's `Link` that never prefetches, as\nthe file answers with a redirect to storage that Next.js' prefetch can't follow (CORS); for interface-web-library's\n`Button` `link`, or anywhere a link to a file is drawn.",
+          "examples": ["<Button href=\"/file/018f….pdf\" link={FileLink}>PDF</Button>"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-migration",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FILE_MIGRATIONS",
+          "kind": "constant",
+          "import": "@sharadox/file-web-library/file-migration",
+          "signatures": ["FILE_MIGRATIONS: readonly Migration[]"],
+          "summary": "The migrations of file-web-library's tables, forward only (never edit one once applied; add the next), to apply\nwith database-web-library's `migrate` into the application's schema, after the schema's audit and type-count\nfunctions (`auditMigration`, `typeCountMigration`). Their SQL names no schema: the search path picks it.\n\n- `file_branch` and `file_thing`: the branches (`development`) and things (`job-file`) files are stored under,\n  rows added the first time one is used, by identifier unique without regard to case; `RESTRICT`: a branch or a\n  thing stays while a file or an upload is under it.\n- `file`: its branch, its thing and its size; exactly one type row (`file_png` … `file_pdf`, checked at commit).\n- `file_original_name`: the name it was uploaded with, when it was uploaded.\n- `upload`: an upload not yet completed (its declared type, file name and size).",
+          "examples": [
+            "await migrate(database, [schemaMigration, ...FILE_MIGRATIONS, ...partyMigrations], { table: \"platform_migration\" });"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-object-delete",
+      "summary": "",
+      "exports": [
+        {
+          "name": "deleteFileObjects",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-object-delete",
+          "signatures": ["deleteFileObjects(fileStorage: FileStorage, keys: readonly string[]): Promise<boolean>"],
+          "summary": "Deletes objects the only safe way, before their rows: each one deleted, then read back to confirm it is gone. One\nstill there stops everything and answers false (the rows must stay, to try again); true when all are gone (a\nmissing one counts as gone). A storage that fails throws.",
+          "examples": [
+            "if (!(await deleteFileObjects(server.fileStorage, files.map(({ key }) => key)))) return { removed: false, reason: \"file-storage\" };"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-read-address",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createFileReadAddress",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-read-address",
+          "signatures": [
+            "createFileReadAddress(server: FileServer<Schema>, properties: FileReadAddress): Promise<string | undefined>"
+          ],
+          "summary": "A short-lived address to show a file (a preview Next.js images make, a PDF in the browser) or download it under\nits original name, from the storage itself (a presigned GET), once the caller has checked that the person may\nread what the file belongs to; undefined when there is no such file.",
+          "examples": [
+            "const url = await createFileReadAddress(server, { fileId, download: true });\nif (url) return Response.redirect(url, 307);"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileReadAddress",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-read-address/type",
+          "signatures": ["interface FileReadAddress"],
+          "summary": "Which file to read, for how long, and whether to download it.",
+          "examples": [],
+          "members": [
+            {
+              "name": "fileId",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "expiresInSeconds",
+              "type": "number",
+              "optional": true,
+              "summary": "Five minutes by default.",
+              "default": ""
+            },
+            {
+              "name": "download",
+              "type": "boolean",
+              "optional": true,
+              "summary": "Downloads it under its original name (or `<thing>.<extension>`) rather than showing it.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-record",
+      "summary": "",
+      "exports": [
+        {
+          "name": "insertFile",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-record",
+          "signatures": [
+            "insertFile(server: FileServer<Schema>, properties: FileRecording<Schema>): Promise<{ fileId: string; key: string }>"
+          ],
+          "summary": "Records a file's row before its object is stored (no object is ever left without its row), all at once: its branch\nand thing (rows of their own, added the first time), its type's row (`file_png`; the type gives the object's\nextension), its original name, and whatever `link` adds (the application's row that owns it), in one transaction\n(the caller's, when it is in one). Throws for a media type without a table of its own (`FILE_TYPES`), storing\nnothing. Answers its id and the object's key.",
+          "examples": [
+            "const { fileId, key } = await insertFile(server, {\n  thing: \"item-photo\",\n  contentType: check.contentType,\n  byteSize: bytes.length,\n  link: (transaction, fileId) => transaction.insertInto(\"file_item\").values({ file_id: fileId, item_id }).execute().then(() => undefined),\n});"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "readFiles",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-record",
+          "signatures": ["readFiles(server: FileServer<Schema>, filter: FileFilter): Promise<StoredFile[]>"],
+          "summary": "Stored files with their branch, thing, type, original name and object keys, oldest first: by id (ids that aren't\nUUIDs find nothing), or every one of a branch.",
+          "examples": ["const [file] = await readFiles(server, { fileIds: [fileId] });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileRecording",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-record/type",
+          "signatures": ["interface FileRecording"],
+          "summary": "A file to record: what it is for, what it is, and what links it to its owner.",
+          "examples": [],
+          "members": [
+            {
+              "name": "thing",
+              "type": "string",
+              "optional": false,
+              "summary": "The thing in the area (`item-photo`, `quotation`): its objects' third key segment, a kebab-case identifier.",
+              "default": ""
+            },
+            {
+              "name": "contentType",
+              "type": "string",
+              "optional": false,
+              "summary": "The media type, from the content (`image/png`): one of `FILE_TYPES`, which gives the object's extension.",
+              "default": ""
+            },
+            {
+              "name": "byteSize",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "originalName",
+              "type": "string",
+              "optional": true,
+              "summary": "The name it was uploaded with (none for a file the application made).",
+              "default": ""
+            },
+            {
+              "name": "link",
+              "type": "(transaction: Kysely<Schema>, fileId: string): Promise<void>",
+              "optional": true,
+              "summary": "Links the new file to what it belongs to (a row of the application's own table), in the same transaction.",
+              "default": ""
+            },
+            {
+              "name": "now",
+              "type": "number",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "StoredFile",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-record/type",
+          "signatures": ["interface StoredFile"],
+          "summary": "A stored file's row with its thing and type (media type and extension), and the key of its object.",
+          "examples": [],
+          "members": [
+            {
+              "name": "fileId",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "branch",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "thing",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "contentType",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "extension",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "byteSize",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "originalName",
+              "type": "string",
+              "optional": true,
+              "summary": "The name it was uploaded with, when it was uploaded.",
+              "default": ""
+            },
+            {
+              "name": "createdAt",
+              "type": "Date",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "key",
+              "type": "string",
+              "optional": false,
+              "summary": "`<branch>/<area>/<thing>/<file id>.<extension>` (see `fileKey`).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileFilter",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/file-record/type",
+          "signatures": ["type FileFilter = { fileIds: readonly string[] } | { branch: string }"],
+          "summary": "Which files to read: by id, or every one of a branch.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-send",
+      "summary": "",
+      "exports": [
+        {
+          "name": "sendFile",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-send",
+          "signatures": [
+            "sendFile(address: UploadAddress, file: Blob, properties?: FileSendOptions): Promise<boolean>"
+          ],
+          "summary": "Sends a file from the browser straight to its upload address (a presigned PUT, past the server's request size\nlimit), with its headers exactly as given, telling how far it has come (`XMLHttpRequest`: `fetch` can't tell an\nupload's progress). True once the storage took it; false when it refused it, the network failed, or `signal`\nstopped it.",
+          "examples": [
+            "const sent = await sendFile(upload.address, file, { onProgress: (loaded, total) => setShare(loaded / total) });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileSendOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-send/type",
+          "signatures": ["interface FileSendOptions"],
+          "summary": "How a file is sent: told how far it has come, and stopped by a signal.",
+          "examples": [],
+          "members": [
+            {
+              "name": "onProgress",
+              "type": "(loaded: number, total: number): void",
+              "optional": true,
+              "summary": "Called as bytes go: how many are sent, of how many.",
+              "default": ""
+            },
+            {
+              "name": "signal",
+              "type": "AbortSignal",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-server",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FileServer",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-server/type",
+          "signatures": ["interface FileServer"],
+          "summary": "What the file functions work with: the database, the storage, and where this deployment's files go.",
+          "examples": [],
+          "members": [
+            {
+              "name": "database",
+              "type": "Kysely<Schema>",
+              "optional": false,
+              "summary": "The database, its search path at the schema `FILE_MIGRATIONS` were applied to (with the application's own tables).",
+              "default": ""
+            },
+            {
+              "name": "fileStorage",
+              "type": "FileStorage",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "branch",
+              "type": "string",
+              "optional": false,
+              "summary": "The git branch this deployment runs from (`index`, `development`, `<feature>.development`; `fileStorageBranch`).",
+              "default": ""
+            },
+            {
+              "name": "area",
+              "type": "string",
+              "optional": false,
+              "summary": "The application's area, the keys' second segment (`platform`), the same for every file of the schema.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-storage",
+      "summary": "",
+      "exports": [
+        {
+          "name": "StoredObject",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-storage/type",
+          "signatures": ["interface StoredObject"],
+          "summary": "A stored object's bytes and type.",
+          "examples": [],
+          "members": [
+            {
+              "name": "bytes",
+              "type": "Uint8Array",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "contentType",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "ListedObject",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-storage/type",
+          "signatures": ["interface ListedObject"],
+          "summary": "An object found by listing: its key, when it was stored, and its size in bytes.",
+          "examples": [],
+          "members": [
+            {
+              "name": "key",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "lastModified",
+              "type": "Date",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "byteSize",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "UploadAddress",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-storage/type",
+          "signatures": ["interface UploadAddress"],
+          "summary": "Where a browser sends a file itself (a presigned request): the address, the method, and the headers to send.",
+          "examples": [],
+          "members": [
+            {
+              "name": "url",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "method",
+              "type": "\"PUT\"",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "headers",
+              "type": "Record<string, string>",
+              "optional": false,
+              "summary": "Headers the request must carry exactly as given (the content type is signed).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "UploadAddressOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-storage/type",
+          "signatures": ["interface UploadAddressOptions"],
+          "summary": "What an upload address allows: exactly this type and this many bytes, for this long.",
+          "examples": [],
+          "members": [
+            {
+              "name": "contentType",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "byteSize",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "expiresInSeconds",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "ReadAddressOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-storage/type",
+          "signatures": ["interface ReadAddressOptions"],
+          "summary": "How long a read address works, and whether it downloads under a name.",
+          "examples": [],
+          "members": [
+            {
+              "name": "expiresInSeconds",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "downloadName",
+              "type": "string",
+              "optional": true,
+              "summary": "The file name to download as (`Content-Disposition: attachment`); shown in the browser otherwise.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileStorage",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-storage/type",
+          "signatures": ["interface FileStorage"],
+          "summary": "Where files live (object storage such as S3): every object has a `file` row, and the row is deleted only after\nits object. `createAmazonS3FileStorage` for deployments, `createMemoryFileStorage` for tests.",
+          "examples": [],
+          "members": [
+            {
+              "name": "put",
+              "type": "(key: string, bytes: Uint8Array, contentType: string): Promise<void>",
+              "optional": false,
+              "summary": "Stores bytes under `key` (objects are immutable: a new file gets a new key).",
+              "default": ""
+            },
+            {
+              "name": "get",
+              "type": "(key: string): Promise<StoredObject | undefined>",
+              "optional": false,
+              "summary": "The object under `key`, or undefined.",
+              "default": ""
+            },
+            {
+              "name": "copy",
+              "type": "(from: string, to: string, contentType: string): Promise<void>",
+              "optional": false,
+              "summary": "Copies the object under `from` to `to`, stored with `contentType`; throws when `from` is missing.",
+              "default": ""
+            },
+            {
+              "name": "remove",
+              "type": "(key: string): Promise<void>",
+              "optional": false,
+              "summary": "Deletes the object under `key`; a missing object is not an error.",
+              "default": ""
+            },
+            {
+              "name": "list",
+              "type": "(prefix: string): Promise<ListedObject[]>",
+              "optional": false,
+              "summary": "Every object whose key starts with `prefix` (all pages), by key.",
+              "default": ""
+            },
+            {
+              "name": "createUploadAddress",
+              "type": "(key: string, options: UploadAddressOptions): Promise<UploadAddress>",
+              "optional": false,
+              "summary": "An address a browser uploads one object to itself, past the server's request size limit (a presigned PUT).",
+              "default": ""
+            },
+            {
+              "name": "createReadAddress",
+              "type": "(key: string, options: ReadAddressOptions): Promise<string>",
+              "optional": false,
+              "summary": "A short-lived address to read an object from (a presigned GET), for previews and downloads.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-sweep",
+      "summary": "",
+      "exports": [
+        {
+          "name": "sweepOrphanFiles",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-sweep",
+          "signatures": [
+            "sweepOrphanFiles(server: FileServer<Schema>, properties?: { now?: number }): Promise<number>"
+          ],
+          "summary": "Deletes the objects under the server's own branch and area (`<branch>/<area>/`) that no `file` or `upload` row\nknows and that are older than a day: what an upload left behind when saving its row failed. An object whose key\nisn't exactly the one its row derives (`fileKey`, `uploadKey`) has no row either. Another application's objects in\nthe same bucket (another area) are never touched. Run it daily; answers how many it deleted.",
+          "examples": ["const deleted = await sweepOrphanFiles(server, { now: Date.now() });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-type",
+      "summary": "",
+      "exports": [
+        {
+          "name": "FILE_TYPES",
+          "kind": "constant",
+          "import": "@sharadox/file-web-library/file-type",
+          "signatures": ["FILE_TYPES: readonly FileType[]"],
+          "summary": "Every type of file stored, each a table of its own (every file has exactly one row among them): the images a\nbrowser shows (PNG, JPEG, GIF, WebP, AVIF, SVG), HEIC (iPhones' photos) and PDF.",
+          "examples": ["FILE_TYPES.map(({ table }) => table); // [\"file_png\", \"file_jpeg\", …, \"file_pdf\"]"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "IMAGE_FILE_TYPES",
+          "kind": "constant",
+          "import": "@sharadox/file-web-library/file-type",
+          "signatures": ["IMAGE_FILE_TYPES: readonly FileTypeIdentifier[]"],
+          "summary": "The types an upload may be when nothing else is asked for: the images every browser shows (not HEIC, not PDF).",
+          "examples": ["checkUpload(bytes, { declaredType, types: [...IMAGE_FILE_TYPES, \"heic\"] });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "fileTypeOf",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-type",
+          "signatures": ["fileTypeOf(contentType: string): FileType | undefined"],
+          "summary": "The type stored with a media type (`image/png`), or undefined.",
+          "examples": ["fileTypeOf(\"image/jpeg\")?.extension; // \"jpg\""],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileTypeIdentifier",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/file-type/type",
+          "signatures": [
+            "type FileTypeIdentifier = \"png\" | \"jpeg\" | \"gif\" | \"webp\" | \"avif\" | \"svg\" | \"heic\" | \"pdf\""
+          ],
+          "summary": "The identifier of a type of file stored.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "FileType",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-type/type",
+          "signatures": ["interface FileType"],
+          "summary": "A type of file stored: its media type, its object's extension, the names and types it may come with, its table.",
+          "examples": [],
+          "members": [
+            {
+              "name": "identifier",
+              "type": "FileTypeIdentifier",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "contentType",
+              "type": "\"image/png\" | \"image/jpeg\" | \"image/gif\" | \"image/webp\" | \"image/avif\" | \"image/svg+xml\" | \"image/heic\" | \"application/pdf\"",
+              "optional": false,
+              "summary": "The media type it is stored and served with (`image/png`).",
+              "default": ""
+            },
+            {
+              "name": "extension",
+              "type": "\"png\" | \"gif\" | \"webp\" | \"avif\" | \"svg\" | \"heic\" | \"pdf\" | \"jpg\"",
+              "optional": false,
+              "summary": "The extension of its objects' keys (`jpg`).",
+              "default": ""
+            },
+            {
+              "name": "fileNameExtensions",
+              "type": "readonly string[]",
+              "optional": false,
+              "summary": "The extensions an uploaded file's name may end with (`jpg`, `jpeg`, `jfif`), in lowercase.",
+              "default": ""
+            },
+            {
+              "name": "declaredTypes",
+              "type": "readonly string[]",
+              "optional": false,
+              "summary": "The media types a browser may declare for it (`image/heic`, `image/heif`).",
+              "default": ""
+            },
+            {
+              "name": "table",
+              "type": "\"file_png\" | \"file_jpeg\" | \"file_gif\" | \"file_webp\" | \"file_avif\" | \"file_svg\" | \"file_heic\" | \"file_pdf\"",
+              "optional": false,
+              "summary": "The table whose row says a file is of this type (`file_png`).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "file-upload",
+      "summary": "",
+      "exports": [
+        {
+          "name": "uploadFile",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/file-upload",
+          "signatures": [
+            "uploadFile(file: File, actions: UploadActions, properties?: FileUploadOptions): Promise<FileUpload>"
+          ],
+          "summary": "Uploads a file from the browser the direct way, in three steps: the server starts the upload (`createUpload`,\nrefusing at once what could never pass), the browser sends the bytes straight to the storage (`sendFile`, with\nits progress), and the server completes it (`completeUpload`, which checks the bytes for real). Answers the stored\nfile, or why not.",
+          "examples": ["const result = await uploadFile(file, { createUpload, completeUpload }, { onProgress });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadAnnouncement",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-upload/type",
+          "signatures": ["interface UploadAnnouncement"],
+          "summary": "What the browser tells the server of a file to upload.",
+          "examples": [],
+          "members": [
+            {
+              "name": "declaredType",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "fileName",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "byteSize",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "UploadActions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-upload/type",
+          "signatures": ["interface UploadActions"],
+          "summary": "The server's two steps of a direct upload, as server actions (or API calls).",
+          "examples": [],
+          "members": [
+            {
+              "name": "createUpload",
+              "type": "(announcement: UploadAnnouncement): Promise<UploadCreated>",
+              "optional": false,
+              "summary": "Starts it: the application's checks, then `createUpload`.",
+              "default": ""
+            },
+            {
+              "name": "completeUpload",
+              "type": "(uploadId: string): Promise<UploadCompleted>",
+              "optional": false,
+              "summary": "Completes it: `completeUpload`, linking the file to what it belongs to.",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileUploadOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/file-upload/type",
+          "signatures": ["interface FileUploadOptions extends FileSendOptions"],
+          "summary": "How the bytes travel: progress, a stop signal, and the sender (`sendFile` by default).",
+          "examples": [],
+          "members": [
+            {
+              "name": "send",
+              "type": "(address: UploadAddress, file: Blob, options: FileSendOptions): Promise<boolean>",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "FileUpload",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/file-upload/type",
+          "signatures": [
+            "type FileUpload = { uploaded: true; file: StoredFile } | { uploaded: false; reason: Extract<UploadCreated, { created: false }>[\"reason\"] | \"send\" | Extract<UploadCompleted, { com…"
+          ],
+          "summary": "The stored file, or why not (`send`: the bytes didn't reach the storage).",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "foreign-signature",
+      "summary": "",
+      "exports": [
+        {
+          "name": "findForeignSignature",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/foreign-signature",
+          "signatures": [
+            "findForeignSignature(bytes: Uint8Array, properties?: ForeignSignatureOptions): ForeignFormat | undefined"
+          ],
+          "summary": "The format of another kind of file hidden inside some bytes (what makes a polyglot: a file that is also a zip, a\nPDF, an archive or a web page), or undefined. Zip headers count only with a plausible version, so the random bytes\nof compressed images almost never match by chance. Formats in `ignore` aren't looked for (a PDF's own signature).",
+          "examples": ["findForeignSignature(pngWithZipInside); // \"zip\""],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "ForeignFormat",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/foreign-signature/type",
+          "signatures": ["type ForeignFormat = \"zip\" | \"pdf\" | \"rar\" | \"7z\" | \"html\" | \"php\""],
+          "summary": "A format whose signature was found inside a file of another format.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "ForeignSignatureOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/foreign-signature/type",
+          "signatures": ["interface ForeignSignatureOptions"],
+          "summary": "What to look for.",
+          "examples": [],
+          "members": [
+            {
+              "name": "ignore",
+              "type": "readonly ForeignFormat[]",
+              "optional": true,
+              "summary": "Formats not looked for (a PDF's own `%PDF-`, or markup its text may name).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "heic-size",
+      "summary": "",
+      "exports": [
+        {
+          "name": "readHeicSize",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/heic-size",
+          "signatures": ["readHeicSize(bytes: Uint8Array): HeicSize | undefined"],
+          "summary": "A HEIC image's size, read from its structure without decoding it (no decoder Next.js uses reads HEVC): the largest\nimage spatial extent (`ispe`) among its item properties (`meta` → `iprp` → `ipco`), which is the whole image when\nit is a grid of tiles, as an iPhone's photos are. Undefined when the structure has none, or is cut short.",
+          "examples": ["readHeicSize(bytes); // { width: 4032, height: 3024 }"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "HeicSize",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/heic-size/type",
+          "signatures": ["interface HeicSize"],
+          "summary": "An image's size in pixels.",
+          "examples": [],
+          "members": [
+            {
+              "name": "width",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "height",
+              "type": "number",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "identifier-row",
+      "summary": "",
+      "exports": [
+        {
+          "name": "identifierRowId",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/identifier-row",
+          "signatures": [
+            "identifierRowId(database: Kysely<FileDatabase>, table: \"file_branch\" | \"file_thing\", identifier: string): Promise<string>"
+          ],
+          "summary": "The id of a branch's or a thing's row by its identifier, added the first time it is used (never changed after).\nThe table checks the identifier (a branch name, or a kebab-case thing).",
+          "examples": ["const branchId = await identifierRowId(database, \"file_branch\", \"development\");"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "image-end",
+      "summary": "",
+      "exports": [
+        {
+          "name": "findImageEnd",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/image-end",
+          "signatures": ["findImageEnd(bytes: Uint8Array, contentType: string): number | undefined"],
+          "summary": "Where an image's own data ends, by its format's structure (PNG after IEND, JPEG after EOI, GIF after its trailer,\nWebP by its size, AVIF and HEIC by their boxes' sizes); undefined when the structure is broken. Anything after the end was added to the\nimage (a polyglot hides another file there). An SVG's reader already refuses anything after its root, so it ends\nat its last byte.",
+          "examples": ["findImageEnd(bytes, \"image/png\") === bytes.length; // nothing after IEND"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "image-type",
+      "summary": "",
+      "exports": [
+        {
+          "name": "sniffImageType",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/image-type",
+          "signatures": ["sniffImageType(bytes: Uint8Array): ImageType | undefined"],
+          "summary": "The real type of an image, from its bytes (never from its name or what the browser declared): PNG, JPEG, GIF,\nWebP, AVIF, SVG or HEIC (an `ftyp` box naming an HEVC brand; AVIF wins when both are named); undefined for anything\nelse.",
+          "examples": ["sniffImageType(bytes); // { contentType: \"image/png\", extension: \"png\" }"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "ImageType",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/image-type/type",
+          "signatures": ["interface ImageType"],
+          "summary": "An image type known from its bytes: its media type and the extension it is stored with.",
+          "examples": [],
+          "members": [
+            {
+              "name": "contentType",
+              "type": "\"image/png\" | \"image/jpeg\" | \"image/gif\" | \"image/webp\" | \"image/avif\" | \"image/svg+xml\" | \"image/heic\"",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "extension",
+              "type": "\"png\" | \"gif\" | \"webp\" | \"avif\" | \"svg\" | \"heic\" | \"jpg\"",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "memory-file-storage",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createMemoryFileStorage",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/memory-file-storage",
+          "signatures": ["createMemoryFileStorage(properties?: { now?: () => number }): MemoryFileStorage"],
+          "summary": "File storage in memory, for tests and local runs: `objects` shows what is stored and `modified` when; `now` is the\nclock that stamps them (the real one by default). Its upload and read addresses lead nowhere (`.invalid`): a test\nplays the browser's upload with `put`.",
+          "examples": [
+            "const storage = createMemoryFileStorage();\nawait storage.put(\"development/account/avatar/0193….png\", bytes, \"image/png\");"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "MemoryFileStorage",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/memory-file-storage/type",
+          "signatures": ["interface MemoryFileStorage extends FileStorage"],
+          "summary": "File storage in memory, with what it holds in view.",
+          "examples": [],
+          "members": [
+            {
+              "name": "objects",
+              "type": "Map<string, StoredObject>",
+              "optional": false,
+              "summary": "Every object, by key.",
+              "default": ""
+            },
+            {
+              "name": "modified",
+              "type": "Map<string, Date>",
+              "optional": false,
+              "summary": "When each object was stored, by key (set one to make it older).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "orphan-object-sweep",
+      "summary": "",
+      "exports": [
+        {
+          "name": "sweepOrphanObjects",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/orphan-object-sweep",
+          "signatures": [
+            "sweepOrphanObjects(fileStorage: FileStorage, properties: OrphanObjectSweep): Promise<number>"
+          ],
+          "summary": "Deletes the objects under `prefix` that are at least `maximumAge` old and whose key no row knows\n(`readKnownKeys`): what an upload left behind when saving its row failed. Answers how many it deleted.",
+          "examples": [
+            "const deleted = await sweepOrphanObjects(storage, { prefix: \"development/platform/\", now: Date.now(), readKnownKeys });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "OrphanObjectSweep",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/orphan-object-sweep/type",
+          "signatures": ["interface OrphanObjectSweep"],
+          "summary": "Where to sweep, from when, and how to know an object has a row.",
+          "examples": [],
+          "members": [
+            {
+              "name": "prefix",
+              "type": "string",
+              "optional": false,
+              "summary": "The prefix swept (an application's area under one branch: `fileAreaPrefix`).",
+              "default": ""
+            },
+            {
+              "name": "now",
+              "type": "number",
+              "optional": false,
+              "summary": "Now, in milliseconds.",
+              "default": ""
+            },
+            {
+              "name": "maximumAge",
+              "type": "number",
+              "optional": true,
+              "summary": "How old an object must be to go, in milliseconds (a day by default: an upload being saved gets its row first).",
+              "default": ""
+            },
+            {
+              "name": "readKnownKeys",
+              "type": "(keys: string[]): Promise<Set<string>>",
+              "optional": false,
+              "summary": "Which of these keys belong to a row (the rest go).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "pdf-check",
+      "summary": "",
+      "exports": [
+        {
+          "name": "checkPdf",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/pdf-check",
+          "signatures": ["checkPdf(bytes: Uint8Array, properties?: PdfCheckOptions): PdfCheck"],
+          "summary": "Whether a PDF is safe to store and offer for download, by its structure and every name in it (also inside\nFlate-compressed streams, where object streams keep dictionaries): `%PDF-` first; `startxref` and `%%EOF` last,\nwith nothing but white space after (an incremental update is fine; anything appended is not); not encrypted; no\nJavaScript, launch actions, embedded or attached files, actions on opening (a page to open at is fine) or on events\n(`/AA`); no stream filters it can't look through; at most `maximumInflatedBytes` inflated in all. Names are read\nwith their `#xx` escapes (`/J#61vaScript` is `/JavaScript`).",
+          "examples": ["const check = checkPdf(bytes);\nif (!check.safe) return refuse(check.reason);"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "PdfRefusal",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/pdf-check/type",
+          "signatures": [
+            "type PdfRefusal = \"header\" | \"trailer\" | \"encrypted\" | \"javascript\" | \"launch\" | \"embedded-file\" | \"open-action\" | \"additional-action\" | \"filter\" | \"stream\""
+          ],
+          "summary": "Why a PDF was refused.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "PdfCheck",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/pdf-check/type",
+          "signatures": ["type PdfCheck = { safe: true } | { safe: false; reason: PdfRefusal }"],
+          "summary": "Whether a PDF is safe to store and show as it is.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "PdfCheckOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/pdf-check/type",
+          "signatures": ["interface PdfCheckOptions"],
+          "summary": "The check's limits.",
+          "examples": [],
+          "members": [
+            {
+              "name": "maximumInflatedBytes",
+              "type": "number",
+              "optional": true,
+              "summary": "The most bytes inflated from compressed streams, all together (64 MiB by default).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "svg-check",
+      "summary": "",
+      "exports": [
+        {
+          "name": "checkSvg",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/svg-check",
+          "signatures": ["checkSvg(text: string): SvgCheck"],
+          "summary": "Whether an SVG is safe to store and show exactly as uploaded. A small strict reader, not a browser: anything it\ndoesn't understand is refused, nothing is ever rewritten. Refused: DOCTYPE, ENTITY and CDATA; processing\ninstructions (but the leading XML declaration); `<script>`, `<foreignObject>`, animations and any element outside\nthe drawing ones; `on…` attributes; `href`s and `url()`s to anything but `#id`; `javascript:`, `vbscript:` and\n`data:` addresses; styles with `@import`, `expression(`, `image-set(`, `src(`, escapes or external `url()`s;\nunknown entities; and markup that isn't one balanced `<svg>` root.",
+          "examples": [
+            "checkSvg('<svg xmlns=\"http://www.w3.org/2000/svg\"><script/></svg>'); // { safe: false, reason: \"script\" }"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "SvgRefusal",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/svg-check/type",
+          "signatures": [
+            "type SvgRefusal = \"declaration\" | \"processing-instruction\" | \"script\" | \"foreign-object\" | \"element\" | \"event-handler\" | \"external-reference\" | \"url\" | \"style\" | \"entity\" | \"mark…"
+          ],
+          "summary": "Why an SVG was refused.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "SvgCheck",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/svg-check/type",
+          "signatures": ["type SvgCheck = { safe: true } | { safe: false; reason: SvgRefusal }"],
+          "summary": "Whether an SVG is safe to store and show as it is.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "test-file-server",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createTestFileServer",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/test-file-server",
+          "signatures": ["createTestFileServer(properties?: TestFileServerOptions): Promise<TestFileServer>"],
+          "summary": "For tests: a file server on Postgres in memory (PGlite) with `FILE_MIGRATIONS` applied to `public`, after the audit\nand type-count functions (the audit's actor being a table `actor` of its own, set in `public.actor`), and a memory\nstorage. Needs `@electric-sql/pglite` installed (a development dependency is enough).",
+          "examples": ["const { server, storage, close } = await createTestFileServer({ area: \"platform\" });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "TestFileServer",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/test-file-server/type",
+          "signatures": ["interface TestFileServer"],
+          "summary": "A file server for tests, its memory storage in view, and the way to close its database.",
+          "examples": [],
+          "members": [
+            {
+              "name": "server",
+              "type": "FileServer",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "storage",
+              "type": "MemoryFileStorage",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "close",
+              "type": "(): Promise<void>",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "TestFileServerOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/test-file-server/type",
+          "signatures": ["interface TestFileServerOptions"],
+          "summary": "Where a test server's files go, and its storage's clock.",
+          "examples": [],
+          "members": [
+            {
+              "name": "branch",
+              "type": "string",
+              "optional": true,
+              "summary": "`test.development` by default.",
+              "default": ""
+            },
+            {
+              "name": "area",
+              "type": "string",
+              "optional": true,
+              "summary": "`test` by default.",
+              "default": ""
+            },
+            {
+              "name": "now",
+              "type": "() => number",
+              "optional": true,
+              "summary": "The storage's clock (the real one by default).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "test-image",
+      "summary": "",
+      "exports": [
+        {
+          "name": "TestImageFormat",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/test-image",
+          "signatures": [
+            "type TestImageFormat = \"png\" | \"jpeg\" | \"gif\" | \"webp\" | \"avif\" | \"svg\" | \"heic\""
+          ],
+          "summary": "The formats `createTestImage` makes.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "createTestImage",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/test-image",
+          "signatures": [
+            "createTestImage(format: TestImageFormat, properties?: { width?: number; height?: number }): Promise<Uint8Array<ArrayBufferLike>>"
+          ],
+          "summary": "A real, valid image for tests (a plain color), made by the same decoder that checks uploads: PNG, JPEG, GIF, WebP,\nAVIF or SVG, 2 by 2 pixels unless asked otherwise. A HEIC has a real structure and size but no decodable picture\n(nothing here encodes HEVC), which is all `checkUpload` reads of one.",
+          "examples": ["const png = await createTestImage(\"png\", { width: 5000, height: 1 });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "test-pdf",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createTestPdf",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/test-pdf",
+          "signatures": ["createTestPdf(properties?: TestPdfOptions): Uint8Array"],
+          "summary": "A real PDF for tests: one empty page, with its header, numbered objects, cross-reference table and trailer, and\nwhatever else is asked for (catalog or trailer entries, more objects), to test what `checkPdf` refuses.",
+          "examples": ["const pdf = createTestPdf({ objects: [\"<< /S /JavaScript /JS (app.alert(1)) >>\"] });"],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "TestPdfOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/test-pdf/type",
+          "signatures": ["interface TestPdfOptions"],
+          "summary": "What a test PDF holds beyond its one empty page.",
+          "examples": [],
+          "members": [
+            {
+              "name": "catalog",
+              "type": "string",
+              "optional": true,
+              "summary": "More entries of the catalog's dictionary (`/OpenAction 4 0 R`).",
+              "default": ""
+            },
+            {
+              "name": "objects",
+              "type": "(string | Uint8Array<ArrayBufferLike>)[]",
+              "optional": true,
+              "summary": "More objects, numbered from 4 (after the catalog, the pages and the page): text, or bytes kept as they are.",
+              "default": ""
+            },
+            {
+              "name": "trailer",
+              "type": "string",
+              "optional": true,
+              "summary": "More entries of the trailer's dictionary (`/Encrypt 4 0 R`).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "upload-check",
+      "summary": "",
+      "exports": [
+        {
+          "name": "UPLOAD_MAXIMUM_BYTES",
+          "kind": "constant",
+          "import": "@sharadox/file-web-library/upload-check",
+          "signatures": ["UPLOAD_MAXIMUM_BYTES: number"],
+          "summary": "The largest upload accepted by default: 5 MiB.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UPLOAD_MAXIMUM_SIDE",
+          "kind": "constant",
+          "import": "@sharadox/file-web-library/upload-check",
+          "signatures": ["UPLOAD_MAXIMUM_SIDE: 4096"],
+          "summary": "The widest and highest image accepted by default, in pixels.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UPLOAD_MAXIMUM_PIXELS",
+          "kind": "constant",
+          "import": "@sharadox/file-web-library/upload-check",
+          "signatures": ["UPLOAD_MAXIMUM_PIXELS: number"],
+          "summary": "The most pixels decoded by default, every frame of an animation together: four full-size frames.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "checkUpload",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/upload-check",
+          "signatures": ["checkUpload(bytes: Uint8Array, properties: UploadCheckOptions): Promise<UploadCheck>"],
+          "summary": "The security checks every upload passes before it is stored, exactly as it came (never re-encoded), whatever the\nbrowser checked. In order: some bytes, under the byte limit (`maximumPdfBytes` for a PDF); one of `types` by its\nreal bytes (by default the images a browser shows: PNG, JPEG, GIF, WebP, AVIF, SVG; HEIC and PDF when asked); one\nof the types it may be declared as, and a file name ending in one of its type's extensions; then by type:\n\n- SVG: nothing that could run or load anything (`checkSvg`);\n- PDF: no other file inside, and safe by `checkPdf` (no JavaScript, launch or open actions, embedded files,\n  encryption, or anything after its end);\n- every image: no polyglot (another format's signature inside, such as a zip, PDF or web page, or anything after\n  the image's own end);\n- HEIC: its size read from its structure (`readHeicSize`), within the width, height and pixel limits; it isn't\n  decoded (no decoder Next.js uses reads HEVC);\n- the other images: decoded whole (every frame) by the decoder Next.js uses (sharp), which proves it is valid and\n  gives its size, within the width, height and pixel limits.",
+          "examples": [
+            "const check = await checkUpload(bytes, { declaredType: file.type, fileName: file.name, types: [\"jpeg\", \"heic\", \"pdf\"] });\nif (!check.accepted) return refuse(check.reason);"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadRefusal",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/upload-check/type",
+          "signatures": [
+            "type UploadRefusal = \"empty\" | \"size\" | \"type\" | \"mismatch\" | \"extension\" | \"unsafe\" | \"polyglot\" | \"corrupt\" | \"dimensions\""
+          ],
+          "summary": "Why an upload was refused.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "AcceptedUpload",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/upload-check/type",
+          "signatures": [
+            "type AcceptedUpload = { accepted: true; width: number; height: number } & ImageType | { accepted: true; contentType: Extract<FileType[\"contentType\"], \"application/pdf\">; extension: \"…"
+          ],
+          "summary": "An accepted upload: an image with its size in pixels (one frame), or a PDF.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadCheck",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/upload-check/type",
+          "signatures": ["type UploadCheck = AcceptedUpload | { accepted: false; reason: UploadRefusal }"],
+          "summary": "What checking an upload came to: its real type (and an image's size), or why it was refused.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadCheckOptions",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/upload-check/type",
+          "signatures": ["interface UploadCheckOptions"],
+          "summary": "What the upload says about itself, the types it may be, and the limits.",
+          "examples": [],
+          "members": [
+            {
+              "name": "declaredType",
+              "type": "string",
+              "optional": false,
+              "summary": "The content type the browser declared (`file.type`).",
+              "default": ""
+            },
+            {
+              "name": "fileName",
+              "type": "string",
+              "optional": true,
+              "summary": "The file's name as uploaded (`file.name`), whose extension must be its type's.",
+              "default": ""
+            },
+            {
+              "name": "types",
+              "type": "readonly FileTypeIdentifier[]",
+              "optional": true,
+              "summary": "The types it may be (`IMAGE_FILE_TYPES` by default: PNG, JPEG, GIF, WebP, AVIF, SVG).",
+              "default": ""
+            },
+            {
+              "name": "maximumBytes",
+              "type": "number",
+              "optional": true,
+              "summary": "The largest file, in bytes (`UPLOAD_MAXIMUM_BYTES`, 5 MiB, by default).",
+              "default": ""
+            },
+            {
+              "name": "maximumPdfBytes",
+              "type": "number",
+              "optional": true,
+              "summary": "The largest PDF, in bytes (`maximumBytes` by default).",
+              "default": ""
+            },
+            {
+              "name": "maximumWidth",
+              "type": "number",
+              "optional": true,
+              "summary": "The widest image, in pixels (`UPLOAD_MAXIMUM_SIDE`, 4096, by default).",
+              "default": ""
+            },
+            {
+              "name": "maximumHeight",
+              "type": "number",
+              "optional": true,
+              "summary": "The highest image (one frame), in pixels (`UPLOAD_MAXIMUM_SIDE`, 4096, by default).",
+              "default": ""
+            },
+            {
+              "name": "maximumPixels",
+              "type": "number",
+              "optional": true,
+              "summary": "The most pixels decoded, every frame together (`UPLOAD_MAXIMUM_PIXELS` by default).",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "upload-complete",
+      "summary": "",
+      "exports": [
+        {
+          "name": "completeUpload",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/upload-complete",
+          "signatures": [
+            "completeUpload(server: FileServer<Schema>, properties: UploadComplete<Schema>): Promise<UploadCompleted>"
+          ],
+          "summary": "Completes a direct upload (`createUpload`) once the browser has sent its bytes: reads them from the quarantine key\n(no more bytes than announced), checks them with `checkUpload` against the declared type and name, then records\nthe file (its row first, linked by `link` in the same transaction), copies the bytes to its key, and deletes the\nquarantine copy and the upload. Refused bytes are deleted with their upload. A copy that fails removes the new\nrow again and throws, keeping the upload to try again.",
+          "examples": [
+            "const done = await completeUpload(server, { uploadId, thing: \"item-photo\", types: [\"jpeg\", \"heic\"], maximumBytes: 25_000_000 });\nif (!done.completed) return refuse(done.reason);"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadComplete",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/upload-complete/type",
+          "signatures": ["interface UploadComplete extends Omit<UploadCheckOptions, \"declaredType\" | \"fileName\">"],
+          "summary": "An upload to complete: which, what it becomes, and the checks it must pass (as `checkUpload`'s).",
+          "examples": [],
+          "members": [
+            {
+              "name": "uploadId",
+              "type": "string",
+              "optional": false,
+              "summary": "",
+              "default": ""
+            },
+            {
+              "name": "thing",
+              "type": "string",
+              "optional": false,
+              "summary": "The thing the file is for (`item-photo`).",
+              "default": ""
+            },
+            {
+              "name": "originalName",
+              "type": "string",
+              "optional": true,
+              "summary": "The name to keep (the uploaded file's name by default).",
+              "default": ""
+            },
+            {
+              "name": "link",
+              "type": "(transaction: Kysely<Schema>, fileId: string): Promise<void>",
+              "optional": true,
+              "summary": "Links the new file to what it belongs to, in the transaction that records it.",
+              "default": ""
+            },
+            {
+              "name": "now",
+              "type": "number",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "UploadCompleted",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/upload-complete/type",
+          "signatures": [
+            "type UploadCompleted = { completed: true; file: StoredFile; width?: number; height?: number } | { completed: false; reason: \"upload\" | \"object\" | UploadRefusal }"
+          ],
+          "summary": "The file it became (with an image's size), or why not.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "upload-create",
+      "summary": "",
+      "exports": [
+        {
+          "name": "createUpload",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/upload-create",
+          "signatures": ["createUpload(server: FileServer<Schema>, properties: UploadCreate): Promise<UploadCreated>"],
+          "summary": "Starts a direct upload, for files larger than a server function takes (Vercel's: 4.5 MB): refuses at once what\ncould never pass (no bytes, over the limit, a declared type not allowed, a name too long or not ending in one of\nits type's extensions), records the upload, and answers a presigned address to its quarantine key\n(`<branch>/<area>/upload/<id>`) that takes exactly the declared type and size. The browser sends the bytes there\nitself, then asks for `completeUpload`, which checks them for real; whatever isn't completed is swept after a day\n(`sweepUploads`). Joins the transaction `server.database` is in, if one.",
+          "examples": [
+            "const upload = await createUpload(server, { declaredType: file.type, fileName: file.name, byteSize: file.size, types: [\"jpeg\", \"heic\"] });\nif (upload.created) await fetch(upload.address.url, { method: upload.address.method, headers: upload.address.headers, body: file });"
+          ],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadCreate",
+          "kind": "interface",
+          "import": "@sharadox/file-web-library/upload-create/type",
+          "signatures": ["interface UploadCreate"],
+          "summary": "An upload to start: what the browser says of the file, and what may be uploaded.",
+          "examples": [],
+          "members": [
+            {
+              "name": "declaredType",
+              "type": "string",
+              "optional": false,
+              "summary": "The content type the browser declares (`file.type`), which the address signs.",
+              "default": ""
+            },
+            {
+              "name": "fileName",
+              "type": "string",
+              "optional": false,
+              "summary": "The file's name (`file.name`), 1 to 255 characters, ending in one of its type's extensions.",
+              "default": ""
+            },
+            {
+              "name": "byteSize",
+              "type": "number",
+              "optional": false,
+              "summary": "Its size in bytes (`file.size`), which the address signs.",
+              "default": ""
+            },
+            {
+              "name": "types",
+              "type": "readonly FileTypeIdentifier[]",
+              "optional": true,
+              "summary": "The types it may be (`IMAGE_FILE_TYPES` by default).",
+              "default": ""
+            },
+            {
+              "name": "maximumBytes",
+              "type": "number",
+              "optional": true,
+              "summary": "The largest file, in bytes (`UPLOAD_MAXIMUM_BYTES` by default).",
+              "default": ""
+            },
+            {
+              "name": "maximumPdfBytes",
+              "type": "number",
+              "optional": true,
+              "summary": "The largest PDF, in bytes (`maximumBytes` by default).",
+              "default": ""
+            },
+            {
+              "name": "expiresInSeconds",
+              "type": "number",
+              "optional": true,
+              "summary": "How long the address works, in seconds (15 minutes by default).",
+              "default": ""
+            },
+            {
+              "name": "now",
+              "type": "number",
+              "optional": true,
+              "summary": "",
+              "default": ""
+            }
+          ],
+          "deprecated": null
+        },
+        {
+          "name": "UploadCreateRefusal",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/upload-create/type",
+          "signatures": ["type UploadCreateRefusal = \"empty\" | \"size\" | \"type\" | \"extension\" | \"name\""],
+          "summary": "Why an upload was refused before it started.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        },
+        {
+          "name": "UploadCreated",
+          "kind": "type",
+          "import": "@sharadox/file-web-library/upload-create/type",
+          "signatures": [
+            "type UploadCreated = { created: true; uploadId: string; address: UploadAddress; expiresAt: Date } | { created: false; reason: UploadCreateRefusal }"
+          ],
+          "summary": "The upload started, with where the browser sends its bytes, or why it can't be.",
+          "examples": [],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "upload-sweep",
+      "summary": "",
+      "exports": [
+        {
+          "name": "sweepUploads",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/upload-sweep",
+          "signatures": ["sweepUploads(server: FileServer<Schema>, properties?: { now?: number }): Promise<number>"],
+          "summary": "Deletes the server's branch's uploads that were never completed, a day old or more: each one's quarantine object\nfirst, confirmed gone, then its row (an object still there keeps its row, to try again the next day). Run it\ndaily; answers how many it deleted.",
+          "examples": ["const deleted = await sweepUploads(server, { now: Date.now() });"],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    },
+    {
+      "name": "uuid-list",
+      "summary": "",
+      "exports": [
+        {
+          "name": "uuidList",
+          "kind": "function",
+          "import": "@sharadox/file-web-library/uuid-list",
+          "signatures": ["uuidList(texts: readonly string[]): RawBuilder<string>"],
+          "summary": "A subquery of the texts that are UUIDs, cast to `uuid` (`pg_input_is_valid`, Postgres 16 and later), for\n`where(\"id\", \"in\", uuidList(ids))`: an id from a request that isn't one finds nothing instead of failing the\nquery as a type error.",
+          "examples": [
+            "const rows = await database.selectFrom(\"upload\").selectAll().where(\"id\", \"in\", uuidList([uploadId])).execute();"
+          ],
+          "members": [],
+          "deprecated": null
+        }
+      ]
+    }
+  ]
+}
