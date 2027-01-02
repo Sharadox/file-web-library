@@ -1,12 +1,13 @@
 {
   "name": "@sharadox/file-web-library",
-  "version": "0.1.16",
+  "version": "0.1.17",
   "description": "Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine, and the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).",
   "private": false,
   "license": "SEE LICENSE IN LICENSE.md",
   "author": "Sharadox <contact@sharadox.com>",
   "type": "module",
   "exports": {
+    "./documentation.json": "./documentation.json",
     "./*/type": {
       "sharadox-source": "./source/*/type.ts",
       "types": "./distribution/*/type.d.ts"
@@ -23,7 +24,8 @@
   "files": [
     "distribution",
     "LICENSE.md",
-    "source/license"
+    "source/license",
+    "documentation.json"
   ],
   "sideEffects": [
     "**/*.css"
@@ -49,13 +51,13 @@
   },
   "scripts": {
     "build": "library-build",
-    "lint": "eslint --max-warnings=0 .",
+    "lint": "eslint --max-warnings=0 . && documentation-generate --check",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "type-check": "tsc --noEmit",
     "test:unit": "vitest run --coverage",
     "test:benchmark": "vitest bench --run --passWithNoTests",
-    "documentation:build": "typedoc",
+    "documentation:build": "documentation-generate",
     "verify": "turbo run format:check lint type-check test:unit test:benchmark build",
     "prepare": "turborepo-configuration library && (husky || true)"
   },
@@ -79,7 +81,7 @@
   "devDependencies": {
     "@electric-sql/pglite": "0.5.16",
     "@sharadox/es-lint-configuration-web-library": "^0.1.4",
-    "@sharadox/library-build-web-library": "^0.3.1",
+    "@sharadox/library-build-web-library": "0.4.1-development.70",
     "@sharadox/prettier-configuration-web-library": "^0.1.3",
     "@sharadox/turborepo-configuration-web-library": "^0.1.5",
     "@sharadox/type-script-configuration-web-library": "^0.2.4",
@@ -108,5 +110,5 @@
     "type": "git",
     "url": "git+https://github.com/Sharadox/file-web-library.git"
   },
-  "homepage": "https://github.com/Sharadox/file-web-library#readme"
+  "homepage": "https://sharadox.com/en/documentation/file-web-library"
 }

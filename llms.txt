@@ -1,20 +1,339 @@
-# file-web-library
+# @sharadox/file-web-library
 
 > Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine, and the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).
 
-This file describes the repository itself, for language models and agents.
+Full documentation: https://sharadox.com/en/documentation/file-web-library
 
-- Repository: https://github.com/Sharadox/file-web-library (Sharadox organization; main branch `index`, work on `<feature>.development` → `development` → `index`)
-- Agents: AGENTS.md (purpose, layout, commands, rules, how its specialist agent works); the workspace guide is https://github.com/Sharadox/sharadox-tool/blob/index/AGENTS.md
-- Commands: pnpm install, pnpm test:unit, pnpm build, pnpm lint, pnpm type-check, pnpm verify
-- License: Sharadox Open Source License (Licença de Código Aberto Sharadox) 0.3.0; LICENSE.md links the binding Portuguese text (source/license/portuguese.md) and the English translation (source/license/english.md)
+Files for web applications: storage in S3 with a database row for every object, direct uploads through a quarantine,
+and the security checks every upload passes (type from the content, size, dimensions, PDF and SVG safety).
 
-## What it holds
+- **Storage:** a `FileStorage` (S3 through the deployment's own role with no stored key, or memory for tests) that
+  stores, reads, copies, lists and deletes objects, and gives presigned addresses to upload to and read from.
+- **Keys:** every object's key is `<branch>/<area>/<thing>/<UUIDv7>.<extension>`, derived from its row
+  (`index/platform/item-photo/0193….heic`); each branch, and each application's area, has its own prefix.
+- **Rows first, objects first:** a file's row is written before its object is stored, and its object is deleted
+  (and confirmed gone) before its row. Every object has a row; a row another row keeps (`RESTRICT`) stops a
+  deletion before any object goes.
+- **Checks in code,** whatever the browser checked: the type from the content (magic bytes), the declared type and
+  the name's extension, the byte limit, no polyglot, the image decoded whole within its width, height and pixel
+  limits (sharp), SVGs with nothing that runs or loads, PDFs with no JavaScript, launch or open actions, embedded
+  files or encryption (`checkPdf`), HEIC's size from its structure.
+- **Direct uploads:** a server function takes at most a few megabytes (Vercel's: 4.5 MB), so big photos go from the
+  browser straight to S3 through a presigned PUT into a quarantine key, then the server checks them and copies them
+  to their key (`createUpload`, `sendFile`, `completeUpload`, or all three with `uploadFile` and `FileDrop`).
 
-- Storage: `FileStorage` (`file-storage/type`: put, get, copy, remove, list, createUploadAddress, createReadAddress); `createAmazonS3FileStorage`, `amazonS3FileStorageFromEnvironment`, `fileStorageBranch` (`amazon-s3-file-storage`, Vercel OIDC role, presigned PUT/GET); `createMemoryFileStorage` (tests).
-- Keys: `fileKey` → `<branch>/<area>/<thing>/<UUIDv7>.<extension>`, `fileKeyPrefix`, `fileAreaPrefix`, `uploadKey` (`<branch>/<area>/upload/<id>`, the quarantine); `isBranchName`.
-- Checks: `checkUpload(bytes, { declaredType, fileName?, types?, maximumBytes?, maximumPdfBytes?, maximumWidth?, maximumHeight?, maximumPixels? })` (type from the content, declared type and extension, size, polyglots, decoded images via sharp, HEIC size from its structure, PDFs via `checkPdf`, SVGs via `checkSvg`); `FILE_TYPES`, `IMAGE_FILE_TYPES`, `fileTypeOf`; `sniffImageType`, `findImageEnd`, `readHeicSize`, `checkPdf`, `checkSvg`, `findForeignSignature`.
-- Database: `FILE_MIGRATIONS` (`file/0001-file`: `file_branch`, `file_thing`, `file`, type tables `file_png` … `file_pdf` with exactly one per file, `file_original_name`, `upload`), applied into the application's schema after its audit and type-count functions; `FileDatabase`, `FileServer`.
-- Files: `insertFile` (row first, `link` in the same transaction), `readFiles`, `removeFiles` (objects first, confirmed gone; `file-kept` when a RESTRICT row keeps one), `sweepOrphanFiles`, `deleteBranchFiles`, `createFileReadAddress`, `deleteFileObjects`, `sweepOrphanObjects`, `identifierRowId`, `uuidList`.
-- Direct uploads (past Vercel's 4.5 MB request limit): `createUpload` (presigned PUT to the quarantine), `sendFile` and `uploadFile` (browser), `completeUpload` (checks, records, copies, deletes the quarantine copy), `sweepUploads`; the `FileDrop` component; `FileLink` (`file-link`, a link to a stored file that never prefetches) and `isFileAddress` (`file-address`, whether an address is `/file/…`).
-- Tests: `createTestFileServer` (PGlite), `createTestImage` (also a HEIC's structure), `createTestPdf`.
+## Configuration
+
+### The tables
+
+`FILE_MIGRATIONS` (`/file-migration`) creates the tables in the application's schema. Apply them with
+database-web-library's `migrate`, after the schema's own first migration has created the audit and type-count
+functions (`auditMigration`, `typeCountMigration`); their SQL names no schema, the search path picks it.
+
+| Table                                                                                              | Holds                                                                                                                                                      |
+| -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `file_branch`, `file_thing`                                                                        | The branches (`development`) and things (`item-photo`) files are stored under: rows by identifier, added the first time; `RESTRICT` while a file is there. |
+| `file`                                                                                             | Its branch, its thing and its size.                                                                                                                        |
+| `file_png`, `file_jpeg`, `file_gif`, `file_webp`, `file_avif`, `file_svg`, `file_heic`, `file_pdf` | Its type: exactly one row per file, checked at commit.                                                                                                     |
+| `file_original_name`                                                                               | The name it was uploaded with (only when it was uploaded).                                                                                                 |
+| `upload`                                                                                           | An upload not yet completed: its branch, declared type, file name and size. Swept after a day.                                                             |
+
+Every table has a UUIDv7 `id` and the audit columns. What a file belongs to is the application's own table (a link
+such as `file_item (file_id, item_id)`), written in the same transaction through `insertFile`'s `link`; a document
+with legal value refers to its file with `ON DELETE RESTRICT`, which `removeFiles` respects.
+
+```ts
+import { migrate } from "@sharadox/database-web-library/migration";
+import { FILE_MIGRATIONS } from "@sharadox/file-web-library/file-migration";
+
+await migrate(database, [schemaMigration, ...FILE_MIGRATIONS], { table: "platform_migration" });
+```
+
+### The server
+
+Every server function takes a `FileServer` (`/file-server/type`):
+
+```ts
+import {
+  amazonS3FileStorageFromEnvironment,
+  fileStorageBranch,
+} from "@sharadox/file-web-library/amazon-s3-file-storage";
+
+const server: FileServer<PlatformDatabase> = {
+  database, // Kysely, its search path at the schema the migrations were applied to
+  fileStorage: amazonS3FileStorageFromEnvironment(), // FILE_STORAGE_AMAZON_S3_BUCKET, _REGION, _ROLE
+  branch: fileStorageBranch(), // FILE_STORAGE_BRANCH, else VERCEL_GIT_COMMIT_REF
+  area: "platform", // the keys' second segment, the same for every file of the schema
+};
+```
+
+The S3 role needs `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` on the branch's objects and `s3:ListBucket`
+on its prefix. Direct uploads also need the bucket's CORS to allow the site's origin to `PUT` (with the
+`content-type` header).
+
+## Examples
+
+A direct upload, the server's two steps as server actions:
+
+```ts
+"use server";
+export async function startPhotoUpload(file: UploadAnnouncement) {
+  return createUpload(server, { ...file, ...PHOTO_LIMITS });
+}
+export async function completePhotoUpload(uploadId: string) {
+  return completeUpload(server, {
+    uploadId,
+    thing: "item-photo",
+    ...PHOTO_LIMITS,
+    link: (transaction, fileId) =>
+      transaction
+        .insertInto("file_item")
+        .values({ file_id: fileId, item_id: itemId })
+        .execute()
+        .then(() => undefined),
+  });
+}
+const PHOTO_LIMITS = {
+  types: ["png", "jpeg", "webp", "avif", "gif", "heic", "pdf"],
+  maximumBytes: 25 * 1024 * 1024,
+  maximumPdfBytes: 20 * 1024 * 1024,
+  maximumWidth: 12_000,
+  maximumHeight: 12_000,
+  maximumPixels: 144_000_000,
+} as const;
+```
+
+```tsx
+<FileDrop
+  accept="image/*,image/heic,application/pdf"
+  multiple
+  words={words}
+  createUpload={startPhotoUpload}
+  completeUpload={completePhotoUpload}
+  onUploaded={(file) => add(file)}
+/>
+```
+
+The daily maintenance:
+
+```ts
+await sweepUploads(server);
+await sweepOrphanFiles(server);
+```
+
+## Install
+
+```sh
+pnpm add @sharadox/file-web-library
+```
+
+## API
+
+Each export in a line: its signature and the first sentence of its JSDoc. Its properties, examples and the rest of its words: https://sharadox.com/en/documentation/file-web-library.
+
+### `@sharadox/file-web-library/amazon-s3-file-storage`
+
+- `createAmazonS3FileStorage(properties: AmazonS3FileStorageOptions): FileStorage`: Files in a private S3 bucket, reached with the deployment's own short-lived identity: the Vercel OIDC token is exchanged for the role's credentials (no stored key).
+- `amazonS3FileStorageFromEnvironment(environment?: Record<string, string | undefined>): FileStorage`: The Application's S3 file storage, configured by the deployment's environment: `FILE_STORAGE_AMAZON_S3_BUCKET` (the bucket is the Application, for example `luis-pires-decor-web-application`), `FILE_STORAGE_AMAZON_S3_REGION` (`us-east-1`) and `FILE_STORAGE_AMAZON_S3_ROLE` (the role taken with the Vercel OIDC identity).
+- `fileStorageBranch(environment?: Record<string, string | undefined>): string`: The git branch a deployment's files belong to, for the account server's `application.branch`: `FILE_STORAGE_BRANCH`, else `VERCEL_GIT_COMMIT_REF` (the branch Vercel built: `index`, `development`, `<feature>.development`), validated as a branch name (anything else throws).
+- `interface AmazonS3FileStorageOptions`: Where an Application's files are kept in S3.
+
+### `@sharadox/file-web-library/branch-check`
+
+- `isBranchName(text: string): boolean`: Whether text is a git branch name as the workspace names them (`index`, `development`, `<feature>.development`): lowercase letters and digits joined by single `.` or `-`, at most 100 characters (the database checks the same).
+
+### `@sharadox/file-web-library/branch-file-delete`
+
+- `deleteBranchFiles(server: FileServer<Schema>, properties: { branch: string }): Promise<BranchFileDelete>`: Deletes everything a deleted git branch stored in the server's area, for the site to call when a branch goes: every file through `removeFiles` (objects first, confirmed gone, then the rows), every upload (its object, then its row), then any object still under `<branch>/<area>/`, confirmed by listing again, and last the branch's row.
+- `type BranchFileDelete = { deleted: true; files: number; uploads: number; objects: number } | { deleted: false; reason: "branch-invalid" | "branch-protected" | "file-storage" | "file-ke…`: What deleting a branch's files came to.
+
+### `@sharadox/file-web-library/file-address`
+
+- `isFileAddress(href: string): boolean`: Whether an address is a stored file's (`/file/…`, the application's route that redirects to storage), which a link must never prefetch (draw it with `FileLink`).
+
+### `@sharadox/file-web-library/file-database`
+
+- `interface Audit`: The audit columns every table has (database-web-library's `audit_columns`): when the row was made and by whom, and when and by whom it was last changed (empty until the first update).
+- `interface IdentifierTable extends Audit`: A row named by its identifier, unique without regard to case: a git branch (`development`) or a thing (`job-file`).
+- `interface FileTable extends Audit`: A stored file: its object is in storage at the key derived from this row, its branch, its thing and its type (exactly one type row, checked at commit): `<branch>/<area>/<thing>/<id>.<extension>`.
+- `interface FileRowTable extends Audit`: A row giving a file one value (its type, or its original name), unique per file.
+- `interface FileOriginalNameTable extends FileRowTable`: The name a file was uploaded with (none: made by the application, such as a PDF it rendered).
+- `interface UploadTable extends Audit`: An upload not yet completed: the browser sends its bytes to the quarantine key `<branch>/<area>/upload/<id>`, and `completeUpload` checks them before they become a file.
+- `interface FileDatabase`: The tables of file-web-library, in the schema its migrations were applied to.
+
+### `@sharadox/file-web-library/file-delete`
+
+- `removeFiles(server: FileServer<Schema>, properties: { fileIds: readonly string[] }): Promise<FileDelete>`: Removes files the only safe way, in its own transaction: first their rows are deleted (with their type rows, their original names and every row that goes with them), so a row that must keep a file (`RESTRICT`) stops everything before any object goes (`file-kept`); then each object, confirmed gone (read back after deleting it); one still there undoes the transaction (`file-storage`), so every row stays to try again.
+- `type FileDelete = { removed: true; count: number } | { removed: false; reason: "file-storage" | "file-kept" }`: What removing files came to: how many were removed; or `file-storage`: an object was still there after deleting it; or `file-kept`: another row keeps one of the files (`RESTRICT`, such as a document with legal value).
+
+### `@sharadox/file-web-library/file-drop`
+
+- `FileDrop(properties: FileDropProperties): Element`: Where files are added: dropped on the zone or chosen with its button, each uploaded the direct way (`uploadFile`: the server starts it, the browser sends the bytes to the storage, the server checks and completes it), one after another, each with its progress bar.
+- `interface FileDropWords`: What a file drop says, in the reader's language, Title Case where it names.
+- `interface FileDropProperties extends UploadActions`: The server's two steps of a direct upload, as server actions (or API calls).
+
+### `@sharadox/file-web-library/file-key`
+
+- `fileKey(properties: FileKeyParts): string`: The key of a file's object in the Application's bucket (named after the Application), derived from its row: `<branch>/<area>/<thing>/<file id>.<extension>`.
+- `fileKeyPrefix(branch: string): string`: The prefix of every object stored under a branch (`<branch>/`); throws for anything that isn't a branch name, so a listing or deletion never reaches beyond one branch.
+- `fileAreaPrefix(branch: string, area: string): string`: The prefix of every object of an area under a branch (`<branch>/<area>/`), so a listing or deletion never reaches another application's objects in a shared bucket; throws for anything that isn't a branch name or an area.
+- `uploadKey(properties: { branch: string; area: string; uploadId: string }): string`: The quarantine key a browser uploads to before the upload is checked: `<branch>/<area>/upload/<upload id>`, with no extension (its type isn't known yet).
+- `interface FileKeyParts`: What an object's key is made of (the bucket is the Application's, named after it).
+
+### `@sharadox/file-web-library/file-link`
+
+- `FileLink(properties: ButtonLinkProperties): Element`: A link to a stored file (`/file/<id>.pdf`, a document to download): next/link's `Link` that never prefetches, as the file answers with a redirect to storage that Next.js' prefetch can't follow (CORS); for interface-web-library's `Button` `link`, or anywhere a link to a file is drawn.
+
+### `@sharadox/file-web-library/file-migration`
+
+- `FILE_MIGRATIONS: readonly Migration[]`: The migrations of file-web-library's tables, forward only (never edit one once applied; add the next), to apply with database-web-library's `migrate` into the application's schema, after the schema's audit and type-count functions (`auditMigration`, `typeCountMigration`).
+
+### `@sharadox/file-web-library/file-object-delete`
+
+- `deleteFileObjects(fileStorage: FileStorage, keys: readonly string[]): Promise<boolean>`: Deletes objects the only safe way, before their rows: each one deleted, then read back to confirm it is gone.
+
+### `@sharadox/file-web-library/file-read-address`
+
+- `createFileReadAddress(server: FileServer<Schema>, properties: FileReadAddress): Promise<string | undefined>`: A short-lived address to show a file (a preview Next.js images make, a PDF in the browser) or download it under its original name, from the storage itself (a presigned GET), once the caller has checked that the person may read what the file belongs to; undefined when there is no such file.
+- `interface FileReadAddress`: Which file to read, for how long, and whether to download it.
+
+### `@sharadox/file-web-library/file-record`
+
+- `insertFile(server: FileServer<Schema>, properties: FileRecording<Schema>): Promise<{ fileId: string; key: string }>`: Records a file's row before its object is stored (no object is ever left without its row), all at once: its branch and thing (rows of their own, added the first time), its type's row (`file_png`; the type gives the object's extension), its original name, and whatever `link` adds (the application's row that owns it), in one transaction (the caller's, when it is in one).
+- `readFiles(server: FileServer<Schema>, filter: FileFilter): Promise<StoredFile[]>`: Stored files with their branch, thing, type, original name and object keys, oldest first: by id (ids that aren't UUIDs find nothing), or every one of a branch.
+- `interface FileRecording`: A file to record: what it is for, what it is, and what links it to its owner.
+- `interface StoredFile`: A stored file's row with its thing and type (media type and extension), and the key of its object.
+- `type FileFilter = { fileIds: readonly string[] } | { branch: string }`: Which files to read: by id, or every one of a branch.
+
+### `@sharadox/file-web-library/file-send`
+
+- `sendFile(address: UploadAddress, file: Blob, properties?: FileSendOptions): Promise<boolean>`: Sends a file from the browser straight to its upload address (a presigned PUT, past the server's request size limit), with its headers exactly as given, telling how far it has come (`XMLHttpRequest`: `fetch` can't tell an upload's progress).
+- `interface FileSendOptions`: How a file is sent: told how far it has come, and stopped by a signal.
+
+### `@sharadox/file-web-library/file-server`
+
+- `interface FileServer`: What the file functions work with: the database, the storage, and where this deployment's files go.
+
+### `@sharadox/file-web-library/file-storage`
+
+- `interface StoredObject`: A stored object's bytes and type.
+- `interface ListedObject`: An object found by listing: its key, when it was stored, and its size in bytes.
+- `interface UploadAddress`: Where a browser sends a file itself (a presigned request): the address, the method, and the headers to send.
+- `interface UploadAddressOptions`: What an upload address allows: exactly this type and this many bytes, for this long.
+- `interface ReadAddressOptions`: How long a read address works, and whether it downloads under a name.
+- `interface FileStorage`: Where files live (object storage such as S3): every object has a `file` row, and the row is deleted only after its object.
+
+### `@sharadox/file-web-library/file-sweep`
+
+- `sweepOrphanFiles(server: FileServer<Schema>, properties?: { now?: number }): Promise<number>`: Deletes the objects under the server's own branch and area (`<branch>/<area>/`) that no `file` or `upload` row knows and that are older than a day: what an upload left behind when saving its row failed.
+
+### `@sharadox/file-web-library/file-type`
+
+- `FILE_TYPES: readonly FileType[]`: Every type of file stored, each a table of its own (every file has exactly one row among them): the images a browser shows (PNG, JPEG, GIF, WebP, AVIF, SVG), HEIC (iPhones' photos) and PDF.
+- `IMAGE_FILE_TYPES: readonly FileTypeIdentifier[]`: The types an upload may be when nothing else is asked for: the images every browser shows (not HEIC, not PDF).
+- `fileTypeOf(contentType: string): FileType | undefined`: The type stored with a media type (`image/png`), or undefined.
+- `type FileTypeIdentifier = "png" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "heic" | "pdf"`: The identifier of a type of file stored.
+- `interface FileType`: A type of file stored: its media type, its object's extension, the names and types it may come with, its table.
+
+### `@sharadox/file-web-library/file-upload`
+
+- `uploadFile(file: File, actions: UploadActions, properties?: FileUploadOptions): Promise<FileUpload>`: Uploads a file from the browser the direct way, in three steps: the server starts the upload (`createUpload`, refusing at once what could never pass), the browser sends the bytes straight to the storage (`sendFile`, with its progress), and the server completes it (`completeUpload`, which checks the bytes for real).
+- `interface UploadAnnouncement`: What the browser tells the server of a file to upload.
+- `interface UploadActions`: The server's two steps of a direct upload, as server actions (or API calls).
+- `interface FileUploadOptions extends FileSendOptions`: How the bytes travel: progress, a stop signal, and the sender (`sendFile` by default).
+- `type FileUpload = { uploaded: true; file: StoredFile } | { uploaded: false; reason: Extract<UploadCreated, { created: false }>["reason"] | "send" | Extract<UploadCompleted, { com…`: The stored file, or why not (`send`: the bytes didn't reach the storage).
+
+### `@sharadox/file-web-library/foreign-signature`
+
+- `findForeignSignature(bytes: Uint8Array, properties?: ForeignSignatureOptions): ForeignFormat | undefined`: The format of another kind of file hidden inside some bytes (what makes a polyglot: a file that is also a zip, a PDF, an archive or a web page), or undefined.
+- `type ForeignFormat = "zip" | "pdf" | "rar" | "7z" | "html" | "php"`: A format whose signature was found inside a file of another format.
+- `interface ForeignSignatureOptions`: What to look for.
+
+### `@sharadox/file-web-library/heic-size`
+
+- `readHeicSize(bytes: Uint8Array): HeicSize | undefined`: A HEIC image's size, read from its structure without decoding it (no decoder Next.js uses reads HEVC): the largest image spatial extent (`ispe`) among its item properties (`meta` → `iprp` → `ipco`), which is the whole image when it is a grid of tiles, as an iPhone's photos are.
+- `interface HeicSize`: An image's size in pixels.
+
+### `@sharadox/file-web-library/identifier-row`
+
+- `identifierRowId(database: Kysely<FileDatabase>, table: "file_branch" | "file_thing", identifier: string): Promise<string>`: The id of a branch's or a thing's row by its identifier, added the first time it is used (never changed after).
+
+### `@sharadox/file-web-library/image-end`
+
+- `findImageEnd(bytes: Uint8Array, contentType: string): number | undefined`: Where an image's own data ends, by its format's structure (PNG after IEND, JPEG after EOI, GIF after its trailer, WebP by its size, AVIF and HEIC by their boxes' sizes); undefined when the structure is broken.
+
+### `@sharadox/file-web-library/image-type`
+
+- `sniffImageType(bytes: Uint8Array): ImageType | undefined`: The real type of an image, from its bytes (never from its name or what the browser declared): PNG, JPEG, GIF, WebP, AVIF, SVG or HEIC (an `ftyp` box naming an HEVC brand; AVIF wins when both are named); undefined for anything else.
+- `interface ImageType`: An image type known from its bytes: its media type and the extension it is stored with.
+
+### `@sharadox/file-web-library/memory-file-storage`
+
+- `createMemoryFileStorage(properties?: { now?: () => number }): MemoryFileStorage`: File storage in memory, for tests and local runs: `objects` shows what is stored and `modified` when; `now` is the clock that stamps them (the real one by default).
+- `interface MemoryFileStorage extends FileStorage`: File storage in memory, with what it holds in view.
+
+### `@sharadox/file-web-library/orphan-object-sweep`
+
+- `sweepOrphanObjects(fileStorage: FileStorage, properties: OrphanObjectSweep): Promise<number>`: Deletes the objects under `prefix` that are at least `maximumAge` old and whose key no row knows (`readKnownKeys`): what an upload left behind when saving its row failed.
+- `interface OrphanObjectSweep`: Where to sweep, from when, and how to know an object has a row.
+
+### `@sharadox/file-web-library/pdf-check`
+
+- `checkPdf(bytes: Uint8Array, properties?: PdfCheckOptions): PdfCheck`: Whether a PDF is safe to store and offer for download, by its structure and every name in it (also inside Flate-compressed streams, where object streams keep dictionaries): `%PDF-` first; `startxref` and `%%EOF` last, with nothing but white space after (an incremental update is fine; anything appended is not); not encrypted; no JavaScript, launch actions, embedded or attached files, actions on opening (a page to open at is fine) or on events (`/AA`); no stream filters it can't look through; at most `maximumInflatedBytes` inflated in all.
+- `type PdfRefusal = "header" | "trailer" | "encrypted" | "javascript" | "launch" | "embedded-file" | "open-action" | "additional-action" | "filter" | "stream"`: Why a PDF was refused.
+- `type PdfCheck = { safe: true } | { safe: false; reason: PdfRefusal }`: Whether a PDF is safe to store and show as it is.
+- `interface PdfCheckOptions`: The check's limits.
+
+### `@sharadox/file-web-library/svg-check`
+
+- `checkSvg(text: string): SvgCheck`: Whether an SVG is safe to store and show exactly as uploaded.
+- `type SvgRefusal = "declaration" | "processing-instruction" | "script" | "foreign-object" | "element" | "event-handler" | "external-reference" | "url" | "style" | "entity" | "mark…`: Why an SVG was refused.
+- `type SvgCheck = { safe: true } | { safe: false; reason: SvgRefusal }`: Whether an SVG is safe to store and show as it is.
+
+### `@sharadox/file-web-library/test-file-server`
+
+- `createTestFileServer(properties?: TestFileServerOptions): Promise<TestFileServer>`: For tests: a file server on Postgres in memory (PGlite) with `FILE_MIGRATIONS` applied to `public`, after the audit and type-count functions (the audit's actor being a table `actor` of its own, set in `public.actor`), and a memory storage.
+- `interface TestFileServer`: A file server for tests, its memory storage in view, and the way to close its database.
+- `interface TestFileServerOptions`: Where a test server's files go, and its storage's clock.
+
+### `@sharadox/file-web-library/test-image`
+
+- `type TestImageFormat = "png" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "heic"`: The formats `createTestImage` makes.
+- `createTestImage(format: TestImageFormat, properties?: { width?: number; height?: number }): Promise<Uint8Array<ArrayBufferLike>>`: A real, valid image for tests (a plain color), made by the same decoder that checks uploads: PNG, JPEG, GIF, WebP, AVIF or SVG, 2 by 2 pixels unless asked otherwise.
+
+### `@sharadox/file-web-library/test-pdf`
+
+- `createTestPdf(properties?: TestPdfOptions): Uint8Array`: A real PDF for tests: one empty page, with its header, numbered objects, cross-reference table and trailer, and whatever else is asked for (catalog or trailer entries, more objects), to test what `checkPdf` refuses.
+- `interface TestPdfOptions`: What a test PDF holds beyond its one empty page.
+
+### `@sharadox/file-web-library/upload-check`
+
+- `UPLOAD_MAXIMUM_BYTES: number`: The largest upload accepted by default: 5 MiB.
+- `UPLOAD_MAXIMUM_SIDE: 4096`: The widest and highest image accepted by default, in pixels.
+- `UPLOAD_MAXIMUM_PIXELS: number`: The most pixels decoded by default, every frame of an animation together: four full-size frames.
+- `checkUpload(bytes: Uint8Array, properties: UploadCheckOptions): Promise<UploadCheck>`: The security checks every upload passes before it is stored, exactly as it came (never re-encoded), whatever the browser checked.
+- `type UploadRefusal = "empty" | "size" | "type" | "mismatch" | "extension" | "unsafe" | "polyglot" | "corrupt" | "dimensions"`: Why an upload was refused.
+- `type AcceptedUpload = { accepted: true; width: number; height: number } & ImageType | { accepted: true; contentType: Extract<FileType["contentType"], "application/pdf">; extension: "…`: An accepted upload: an image with its size in pixels (one frame), or a PDF.
+- `type UploadCheck = AcceptedUpload | { accepted: false; reason: UploadRefusal }`: What checking an upload came to: its real type (and an image's size), or why it was refused.
+- `interface UploadCheckOptions`: What the upload says about itself, the types it may be, and the limits.
+
+### `@sharadox/file-web-library/upload-complete`
+
+- `completeUpload(server: FileServer<Schema>, properties: UploadComplete<Schema>): Promise<UploadCompleted>`: Completes a direct upload (`createUpload`) once the browser has sent its bytes: reads them from the quarantine key (no more bytes than announced), checks them with `checkUpload` against the declared type and name, then records the file (its row first, linked by `link` in the same transaction), copies the bytes to its key, and deletes the quarantine copy and the upload.
+- `interface UploadComplete extends Omit<UploadCheckOptions, "declaredType" | "fileName">`: An upload to complete: which, what it becomes, and the checks it must pass (as `checkUpload`'s).
+- `type UploadCompleted = { completed: true; file: StoredFile; width?: number; height?: number } | { completed: false; reason: "upload" | "object" | UploadRefusal }`: The file it became (with an image's size), or why not.
+
+### `@sharadox/file-web-library/upload-create`
+
+- `createUpload(server: FileServer<Schema>, properties: UploadCreate): Promise<UploadCreated>`: Starts a direct upload, for files larger than a server function takes (Vercel's: 4.5 MB): refuses at once what could never pass (no bytes, over the limit, a declared type not allowed, a name too long or not ending in one of its type's extensions), records the upload, and answers a presigned address to its quarantine key (`<branch>/<area>/upload/<id>`) that takes exactly the declared type and size.
+- `interface UploadCreate`: An upload to start: what the browser says of the file, and what may be uploaded.
+- `type UploadCreateRefusal = "empty" | "size" | "type" | "extension" | "name"`: Why an upload was refused before it started.
+- `type UploadCreated = { created: true; uploadId: string; address: UploadAddress; expiresAt: Date } | { created: false; reason: UploadCreateRefusal }`: The upload started, with where the browser sends its bytes, or why it can't be.
+
+### `@sharadox/file-web-library/upload-sweep`
+
+- `sweepUploads(server: FileServer<Schema>, properties?: { now?: number }): Promise<number>`: Deletes the server's branch's uploads that were never completed, a day old or more: each one's quarantine object first, confirmed gone, then its row (an object still there keeps its row, to try again the next day).
+
+### `@sharadox/file-web-library/uuid-list`
+
+- `uuidList(texts: readonly string[]): RawBuilder<string>`: A subquery of the texts that are UUIDs, cast to `uuid` (`pg_input_is_valid`, Postgres 16 and later), for `where("id", "in", uuidList(ids))`: an id from a request that isn't one finds nothing instead of failing the query as a type error.
